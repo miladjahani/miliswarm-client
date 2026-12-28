@@ -21,7 +21,8 @@ type DialConfig struct {
 	FragMin     int
 	FragMax     int
 	FragDelayMs int
-	DialTimeout time.Duration
+	MorphEnabled bool
+	DialTimeout  time.Duration
 }
 
 type DialResult struct {
@@ -58,6 +59,33 @@ func DialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.U
 
 	if err := uConn.ApplyPreset(&spec); err != nil {
 		return nil, fmt.Errorf("utls apply preset error: %w", err)
+	}
+	if err := uConn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	return uConn, nil
+}
+
+
+// DialUTLSH2 performs a uTLS Chrome handshake while explicitly enforcing HTTP/2 ALPN ("h2")
+// for Mode B Full-Duplex HTTP/2 Streaming transport.
+func DialUTLSH2(ctx context.Context, rawConn net.Conn, sni string) (*utls.UConn, error) {
+	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
+	if err != nil {
+		return nil, fmt.Errorf("utls spec error: %w", err)
+	}
+	for _, ext := range spec.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = []string{"h2"}
+		}
+	}
+	uConn := utls.UClient(rawConn, &utls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: false,
+		NextProtos:         []string{"h2"},
+	}, utls.HelloCustom)
+	if err := uConn.ApplyPreset(&spec); err != nil {
+		return nil, fmt.Errorf("utls h2 apply preset error: %w", err)
 	}
 	if err := uConn.HandshakeContext(ctx); err != nil {
 		return nil, err

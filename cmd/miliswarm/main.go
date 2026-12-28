@@ -11,6 +11,7 @@ import (
 
 	"io"
 	"github.com/miladjahani/miliswarm-client/pkg/fastpath"
+	"github.com/miladjahani/miliswarm-client/pkg/h2stream"
 	"github.com/miladjahani/miliswarm-client/pkg/mux"
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
 	"github.com/miladjahani/miliswarm-client/pkg/socks5"
@@ -203,7 +204,9 @@ func main() {
 	edgeIP := flag.String("edge-ip", "", "Optional clean Edge IP or comma-separated IP:Port list")
 	uuidStr := flag.String("uuid", "550e8400-e29b-41d4-a716-446655440000", "MiLi-Swarm UUID")
 	proxyHints := flag.String("proxy-hints", "", "Comma-separated fallback ProxyIPs (host:port) for Cloudflare-hosted sites")
-	mode := flag.String("mode", "fast", "Transport mode: fast (v1.1 0-RTT Native Pipe) or mux (v1.0 Swarm Mux)")
+	mode := flag.String("mode", "fast", "Transport mode: fast (WS 0-RTT), h2 (HTTP/2 Split-Stream), auto (WS->H2 fallback), or mux")
+	morph := flag.Bool("morph", false, "Enable Head-of-Flow Morphing decoy frames (SPEC 6.3)")
+	raceMs := flag.Int("race-ms", 900, "Speculative Racing hedge delay in ms across multiple edges (0=off)")
 	frag := flag.Bool("frag", true, "Enable TLS ClientHello fragmentation (default true)")
 	fragMin := flag.Int("frag-min", 20, "Minimum TLS fragment chunk size")
 	fragMax := flag.Int("frag-max", 60, "Maximum TLS fragment chunk size")
@@ -223,6 +226,8 @@ func main() {
 	cfgSNI := *sni
 	cfgUUID := *uuidStr
 	cfgMode := *mode
+	cfgMorph := *morph
+	cfgRaceMs := *raceMs
 	cfgFrag := *frag
 	cfgFragMin := *fragMin
 	cfgFragMax := *fragMax
@@ -248,6 +253,12 @@ func main() {
 		}
 		if !explicit["mode"] {
 			cfgMode = parsed.Mode
+		}
+		if !explicit["morph"] {
+			cfgMorph = parsed.Morph
+		}
+		if !explicit["race-ms"] {
+			cfgRaceMs = parsed.RaceMs
 		}
 		if !explicit["frag"] {
 			cfgFrag = parsed.Frag
@@ -285,6 +296,8 @@ func main() {
 			Host:       cfgHost,
 			Port:       443,
 			Mode:       cfgMode,
+			Morph:      cfgMorph,
+			RaceMs:     cfgRaceMs,
 			Frag:       cfgFrag,
 			FragMin:    cfgFragMin,
 			FragMax:    cfgFragMax,
@@ -323,18 +336,6 @@ func main() {
 			if cfgMode == "mux" {
 				return pool.OpenStream(targetHost, targetPort, proto.RouteAuto, initData)
 			}
-			cfg := transport.DialConfig{
-				Host:        cfgHost,
-				SNI:         cfgSNI,
-				FragEnabled: cfgFrag,
-				FragMin:     cfgFragMin,
-				FragMax:     cfgFragMax,
-				FragDelayMs: cfgFragDelay,
-				DialTimeout: 10 * time.Second,
-			}
-			if len(edgeList) > 0 {
-				cfg.EdgeIP = edgeList[(atomic.AddUint64(&fpEdgeIdx, 1)-1)%uint64(len(edgeList))]
-			}
 			// Pass up to 2 rotated ProxyIPs in proxyHint for fast Cloudflare-hosted failover
 			proxyHint := ""
 			if len(hints) == 1 {
@@ -344,14 +345,54 @@ func main() {
 				j := (i + 1) % uint64(len(hints))
 				proxyHint = hints[i] + "," + hints[j]
 			}
+
+			baseIdx := uint64(0)
+			if len(edgeList) > 0 {
+				baseIdx = atomic.AddUint64(&fpEdgeIdx, 1) - 1
+			}
+			buildCfg := func(cand int) transport.DialConfig {
+				c := transport.DialConfig{
+					Host:         cfgHost,
+					SNI:          cfgSNI,
+					FragEnabled:  cfgFrag,
+					FragMin:      cfgFragMin,
+					FragMax:      cfgFragMax,
+					FragDelayMs:  cfgFragDelay,
+					MorphEnabled: cfgMorph,
+					DialTimeout:  10 * time.Second,
+				}
+				if len(edgeList) > 0 {
+					c.EdgeIP = edgeList[(baseIdx+uint64(cand))%uint64(len(edgeList))]
+				}
+				return c
+			}
+
+			dialSingle := func(dctx context.Context, cand int) (io.ReadWriteCloser, error) {
+				c := buildCfg(cand)
+				switch cfgMode {
+				case "h2":
+					return h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+				case "auto":
+					conn, err := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+					if err == nil {
+						return conn, nil
+					}
+					return h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+				default:
+					return fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+				}
+			}
+
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()
-			return fastpath.Dial(ctx, cfg, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+			allowRace := len(edgeList) >= 2 && cfgRaceMs > 0 && fastpath.IsIdempotentInit(initData)
+			conn, _, err := fastpath.DialWithRace(ctx, len(edgeList), time.Duration(cfgRaceMs)*time.Millisecond, allowRace, dialSingle)
+			return conn, err
 		},
 	}
 
-	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (mode=%s, frag=%v, edges=%d, relays=%d)",
-		*listen, cfgHost, cfgMode, cfgFrag, len(edgeList), len(hints))
+	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (mode=%s, frag=%v, morph=%v, race=%dms, edges=%d, relays=%d)",
+		*listen, cfgHost, cfgMode, cfgFrag, cfgMorph, cfgRaceMs, len(edgeList), len(hints))
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("socks5 server error: %v", err)
 	}

@@ -237,6 +237,10 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 		return nil, errors.New("fastpath server ack mismatch")
 	}
 
+	if cfg.MorphEnabled {
+		_ = SendHeadMorphDecoy(ws, nonce)
+	}
+
 	c := &Conn{
 		ws:         ws,
 		c2sMask:    c2sMask,

@@ -15,7 +15,9 @@ type Config struct {
 	UUID       string
 	Host       string
 	Port       int
-	Mode       string // "fast" (default) or "mux"
+	Mode       string // "fast" (default), "h2", "auto", or "mux"
+	Morph      bool   // Head-of-Flow Morphing
+	RaceMs     int    // Speculative Racing hedge delay in ms (default 900)
 	Frag       bool   // default true
 	FragMin    int    // default 20
 	FragMax    int    // default 60
@@ -78,8 +80,8 @@ func ParseMiliURI(raw string) (*Config, error) {
 	if mode == "" {
 		mode = "fast"
 	}
-	if mode != "fast" && mode != "mux" {
-		return nil, fmt.Errorf("unsupported mode %q (expected fast or mux)", mode)
+	if mode != "fast" && mode != "mux" && mode != "h2" && mode != "auto" {
+		return nil, fmt.Errorf("unsupported mode %q (expected fast, h2, auto, or mux)", mode)
 	}
 
 	frag := true
@@ -110,6 +112,16 @@ func ParseMiliURI(raw string) (*Config, error) {
 		relayRaw = q.Get("fb")
 	}
 
+	morph := false
+	if mv := strings.TrimSpace(q.Get("morph")); mv != "" {
+		low := strings.ToLower(mv)
+		morph = low == "1" || low == "true" || low == "on"
+	}
+	raceMs := 900
+	if rv, err := strconv.Atoi(q.Get("race")); err == nil && rv >= 0 {
+		raceMs = rv
+	}
+
 	name := strings.TrimSpace(u.Fragment)
 	if name == "" {
 		name = "MiLi-Swarm"
@@ -120,6 +132,8 @@ func ParseMiliURI(raw string) (*Config, error) {
 		Host:       host,
 		Port:       port,
 		Mode:       mode,
+		Morph:      morph,
+		RaceMs:     raceMs,
 		Frag:       frag,
 		FragMin:    fmin,
 		FragMax:    fmax,
@@ -165,6 +179,12 @@ func FormatMiliURI(cfg Config) string {
 	}
 	if len(cfg.RelayHints) > 0 {
 		q.Set("relay", strings.Join(cfg.RelayHints, ","))
+	}
+	if cfg.Morph {
+		q.Set("morph", "1")
+	}
+	if cfg.RaceMs > 0 && cfg.RaceMs != 900 {
+		q.Set("race", strconv.Itoa(cfg.RaceMs))
 	}
 
 	name := cfg.Name
