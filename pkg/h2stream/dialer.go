@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"sync"
@@ -20,11 +21,64 @@ import (
 	"golang.org/x/net/http2"
 )
 
+// Shared HTTP/2 transport pool so concurrent SOCKS5 streams multiplex over the same H2 connection.
+var (
+	poolMu    sync.Mutex
+	trPoolMap = make(map[string]*http2.Transport)
+)
+
+func getSharedTransport(cfg transport.DialConfig, targetAddr, sni string, timeout time.Duration) *http2.Transport {
+	key := fmt.Sprintf("%s|%s|%s|%v|%d|%d|%d", cfg.Host, sni, targetAddr, cfg.FragEnabled, cfg.FragMin, cfg.FragMax, cfg.FragDelayMs)
+	poolMu.Lock()
+	defer poolMu.Unlock()
+	if tr, ok := trPoolMap[key]; ok {
+		return tr
+	}
+
+	tr := &http2.Transport{
+		AllowHTTP:       false,
+		ReadIdleTimeout: 30 * time.Second,
+		PingTimeout:     10 * time.Second,
+		DialTLSContext: func(dialCtx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+			t0 := time.Now()
+			rawDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+			rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
+			if err != nil {
+				log.Printf("[h2] tcp dial %s failed after %dms: %v", targetAddr, time.Since(t0).Milliseconds(), err)
+				return nil, err
+			}
+			if tc, ok := rawConn.(*net.TCPConn); ok {
+				_ = tc.SetWriteBuffer(65536)
+				_ = tc.SetReadBuffer(262144)
+				_ = tc.SetNoDelay(true)
+			}
+			var baseConn net.Conn = rawConn
+			if cfg.FragEnabled {
+				delay := time.Duration(cfg.FragDelayMs) * time.Millisecond
+				baseConn = transport.NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
+			}
+			tTLS := time.Now()
+			uConn, err := transport.DialUTLSH2(dialCtx, baseConn, sni)
+			if err != nil {
+				_ = rawConn.Close()
+				log.Printf("[h2] uTLS h2 handshake %s failed after %dms: %v", sni, time.Since(tTLS).Milliseconds(), err)
+				return nil, err
+			}
+			log.Printf("[h2] connected %s (edge=%s, tcp=%dms, tls=%dms, alpn=%q)",
+				sni, targetAddr, tTLS.Sub(t0).Milliseconds(), time.Since(tTLS).Milliseconds(), uConn.ConnectionState().NegotiatedProtocol)
+			return uConn, nil
+		},
+	}
+	trPoolMap[key] = tr
+	return tr
+}
+
 // Conn wraps a single Mode B Full-Duplex HTTP/2 Streaming POST tunnel as an io.ReadWriteCloser.
 // Works on Cloudflare Workers Free Plan with zero WebSocket Upgrade header.
 type Conn struct {
 	pw         *io.PipeWriter
 	respBody   io.ReadCloser
+	cancelReq  context.CancelFunc
 	c2sMask    *proto.CTRMaskStream
 	s2cMask    *proto.CTRMaskStream
 	outMaskRem int
@@ -36,6 +90,7 @@ type Conn struct {
 }
 
 func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, targetHost string, targetPort uint16, routeHint byte, proxyHint string, initData []byte) (*Conn, error) {
+	tStart := time.Now()
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
@@ -88,37 +143,14 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 		timeout = 10 * time.Second
 	}
 
-	h2tr := &http2.Transport{
-		AllowHTTP: false,
-		DialTLSContext: func(dialCtx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
-			rawDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
-			rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
-			if err != nil {
-				return nil, err
-			}
-			if tc, ok := rawConn.(*net.TCPConn); ok {
-				_ = tc.SetWriteBuffer(65536)
-				_ = tc.SetReadBuffer(262144)
-				_ = tc.SetNoDelay(true)
-			}
-			var baseConn net.Conn = rawConn
-			if cfg.FragEnabled {
-				delay := time.Duration(cfg.FragDelayMs) * time.Millisecond
-				baseConn = transport.NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
-			}
-			uConn, err := transport.DialUTLSH2(dialCtx, baseConn, sni)
-			if err != nil {
-				_ = rawConn.Close()
-				return nil, err
-			}
-			return uConn, nil
-		},
-	}
+	h2tr := getSharedTransport(cfg, targetAddr, sni, timeout)
 
+	reqCtx, cancelReq := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
 	reqURL := fmt.Sprintf("https://%s/api/v2/sync", cfg.Host)
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, reqURL, pr)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, reqURL, pr)
 	if err != nil {
+		cancelReq()
 		_ = pr.Close()
 		_ = pw.Close()
 		return nil, err
@@ -127,6 +159,7 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Client-Token", base64.RawURLEncoding.EncodeToString(packet))
+	req.Header.Set("X-Stream-Wake", "1")
 
 	type doRes struct {
 		resp *http.Response
@@ -138,35 +171,60 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 		doCh <- doRes{resp: r, err: e}
 	}()
 
+	// Write the 1-byte wake preamble (0xA0) immediately so Cloudflare's H2 proxy flushes
+	// the request stream and delivers response headers without stalling on an empty pipe.
+	go func() {
+		_, _ = pw.Write([]byte{0xA0})
+	}()
+
 	var resp *http.Response
 	select {
 	case r := <-doCh:
 		if r.err != nil {
+			cancelReq()
 			_ = pw.Close()
-			return nil, fmt.Errorf("h2stream dial failed: %w", r.err)
+			return nil, fmt.Errorf("h2stream roundtrip failed (%dms): %w", time.Since(tStart).Milliseconds(), r.err)
 		}
 		resp = r.resp
 	case <-ctx.Done():
+		cancelReq()
 		_ = pw.Close()
-		return nil, ctx.Err()
+		return nil, fmt.Errorf("h2stream roundtrip timeout (%dms): %w", time.Since(tStart).Milliseconds(), ctx.Err())
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
+		cancelReq()
 		_ = pw.Close()
 		return nil, fmt.Errorf("h2stream unexpected HTTP %d", resp.StatusCode)
 	}
 
 	// Verify 16-byte ServerAckTag from head of streaming response body
 	ackBuf := make([]byte, 16)
-	if _, err := io.ReadFull(resp.Body, ackBuf); err != nil {
+	ackDone := make(chan error, 1)
+	go func() {
+		_, e := io.ReadFull(resp.Body, ackBuf)
+		ackDone <- e
+	}()
+	select {
+	case err := <-ackDone:
+		if err != nil {
+			_ = resp.Body.Close()
+			cancelReq()
+			_ = pw.Close()
+			return nil, fmt.Errorf("h2stream ack read failed (%dms): %w", time.Since(tStart).Milliseconds(), err)
+		}
+	case <-ctx.Done():
 		_ = resp.Body.Close()
+		cancelReq()
 		_ = pw.Close()
-		return nil, fmt.Errorf("h2stream ack read failed: %w", err)
+		return nil, fmt.Errorf("h2stream ack timeout (%dms): %w", time.Since(tStart).Milliseconds(), ctx.Err())
 	}
+
 	expectedAck := fastpath.ComputeExpectedAck(keys.AuthKey, nonce)
 	if !hmac.Equal(ackBuf, expectedAck) {
 		_ = resp.Body.Close()
+		cancelReq()
 		_ = pw.Close()
 		return nil, errors.New("h2stream server ack mismatch")
 	}
@@ -174,6 +232,7 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 	c := &Conn{
 		pw:         pw,
 		respBody:   resp.Body,
+		cancelReq:  cancelReq,
 		c2sMask:    c2sMask,
 		s2cMask:    s2cMask,
 		outMaskRem: proto.FirstDataMaskBytes,
@@ -237,6 +296,7 @@ func (c *Conn) Close() error {
 	c.txMu.Lock()
 	c.closed = true
 	c.txMu.Unlock()
+	c.cancelReq()
 	_ = c.pw.Close()
 	return c.respBody.Close()
 }
