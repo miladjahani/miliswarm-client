@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"time"
 
@@ -83,6 +84,7 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	stream, err := s.DialStream(host, port, initData)
 	if err != nil {
+		log.Printf("[socks5] dial %s:%d failed: %v", host, port, err)
 		return
 	}
 	defer stream.Close()
