@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miladjahani/miliswarm-client/pkg/mux"
@@ -14,69 +15,136 @@ import (
 	"github.com/miladjahani/miliswarm-client/pkg/transport"
 )
 
-// CarrierPool distributes streams across multiple independent Cloudflare Worker carriers
-// so no single Worker isolate hits Cloudflare's outbound concurrency/memory ceiling (close 1006).
+// CarrierPool manages a Swarm of Worker carriers with:
+// - Singleflight dial coalescing (prevents thundering herd on app startup)
+// - SoftTTL Drain-and-Shift rotation (Phase 2)
+// - Multi-Edge-IP round-robin rotation
 type CarrierPool struct {
-	cfg           transport.DialConfig
+	baseCfg       transport.DialConfig
+	edgeIPs       []string
+	edgeIdx       uint64
 	masterSecret  []byte
 	proxyHints    []string
 	maxPerCarrier int
 	maxCarriers   int
 
 	mu       sync.Mutex
+	dialCond *sync.Cond
+	dialing  bool
 	sessions []*mux.Session
+}
+
+func NewCarrierPool(cfg transport.DialConfig, edgeIPs, proxyHints []string, masterSecret []byte, maxCarriers, maxPerCarrier int) *CarrierPool {
+	p := &CarrierPool{
+		baseCfg:       cfg,
+		edgeIPs:       edgeIPs,
+		masterSecret:  masterSecret,
+		proxyHints:    proxyHints,
+		maxPerCarrier: maxPerCarrier,
+		maxCarriers:   maxCarriers,
+	}
+	p.dialCond = sync.NewCond(&p.mu)
+	return p
 }
 
 func (p *CarrierPool) pruneLocked() {
 	alive := p.sessions[:0]
 	for _, s := range p.sessions {
-		if s != nil && !s.IsClosed() {
-			alive = append(alive, s)
+		if s == nil || s.IsClosed() {
+			continue
 		}
+		// Close idle drained carriers cleanly
+		if s.IsDraining() && s.ActiveStreams() == 0 {
+			go s.Close()
+			continue
+		}
+		alive = append(alive, s)
 	}
 	p.sessions = alive
 }
 
-func (p *CarrierPool) pickOrDial() (*mux.Session, error) {
-	p.mu.Lock()
-	p.pruneLocked()
-
+func (p *CarrierPool) findAvailableLocked() *mux.Session {
 	var best *mux.Session
 	bestCount := 1 << 30
 	for _, s := range p.sessions {
+		if s.IsDraining() {
+			continue
+		}
 		c := s.ActiveStreams()
 		if c < p.maxPerCarrier && c < bestCount {
 			best = s
 			bestCount = c
 		}
 	}
-	if best != nil {
-		p.mu.Unlock()
-		return best, nil
-	}
+	return best
+}
 
-	// If we reached maxCarriers, still reuse the least-loaded live carrier
-	if len(p.sessions) >= p.maxCarriers {
-		for _, s := range p.sessions {
-			c := s.ActiveStreams()
-			if c < bestCount {
-				best = s
-				bestCount = c
-			}
-		}
-		p.mu.Unlock()
-		if best != nil {
+func (p *CarrierPool) nextDialConfig() transport.DialConfig {
+	cfg := p.baseCfg
+	if len(p.edgeIPs) > 0 {
+		idx := atomic.AddUint64(&p.edgeIdx, 1) - 1
+		cfg.EdgeIP = p.edgeIPs[idx%uint64(len(p.edgeIPs))]
+	}
+	return cfg
+}
+
+func (p *CarrierPool) pickOrDial() (*mux.Session, error) {
+	p.mu.Lock()
+	for {
+		p.pruneLocked()
+		if best := p.findAvailableLocked(); best != nil {
+			p.mu.Unlock()
 			return best, nil
 		}
-	} else {
+
+		// If another goroutine is already dialing a fresh carrier, wait for it instead of
+		// firing a thundering herd of simultaneous TLS+Fragment handshakes at the ISP.
+		if p.dialing {
+			p.dialCond.Wait()
+			continue
+		}
+
+		// Count active (non-draining) carriers
+		activeCarriers := 0
+		for _, s := range p.sessions {
+			if !s.IsDraining() {
+				activeCarriers++
+			}
+		}
+		if activeCarriers >= p.maxCarriers {
+			// Reuse least-loaded active carrier
+			var fallback *mux.Session
+			bestCount := 1 << 30
+			for _, s := range p.sessions {
+				if !s.IsDraining() && s.ActiveStreams() < bestCount {
+					fallback = s
+					bestCount = s.ActiveStreams()
+				}
+			}
+			p.mu.Unlock()
+			if fallback != nil {
+				return fallback, nil
+			}
+			p.mu.Lock()
+		}
+
+		p.dialing = true
 		p.mu.Unlock()
+		break
 	}
 
-	// Dial a fresh carrier outside the lock so concurrent apps don't serialize
+	defer func() {
+		p.mu.Lock()
+		p.dialing = false
+		p.dialCond.Broadcast()
+		p.mu.Unlock()
+	}()
+
+	cfg := p.nextDialConfig()
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	res, err := transport.DialWebSocketCarrier(ctx, p.cfg)
+	res, err := transport.DialWebSocketCarrier(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +160,7 @@ func (p *CarrierPool) pickOrDial() (*mux.Session, error) {
 	count := len(p.sessions)
 	p.mu.Unlock()
 
-	log.Printf("[carrier #%d] connected to %s (edge=%s, softTTL=%ds)", count, p.cfg.Host, p.cfg.EdgeIP, sess.SoftTTLSec)
+	log.Printf("[carrier #%d] connected to %s (edge=%s, softTTL=%ds)", count, cfg.Host, cfg.EdgeIP, sess.SoftTTLSec)
 	return sess, nil
 }
 
@@ -113,18 +181,28 @@ func (p *CarrierPool) OpenStream(host string, port uint16, routeHint byte, initD
 	return st, nil
 }
 
+func splitCSV(raw string) []string {
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(item); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:10808", "Local SOCKS5 listen address")
 	host := flag.String("host", "", "Cloudflare Worker domain (required)")
 	sni := flag.String("sni", "", "Optional custom SNI (defaults to -host)")
-	edgeIP := flag.String("edge-ip", "", "Optional clean Edge IP or IP:Port")
+	edgeIP := flag.String("edge-ip", "", "Optional clean Edge IP or comma-separated IP:Port list")
 	uuidStr := flag.String("uuid", "550e8400-e29b-41d4-a716-446655440000", "MiLi-Swarm UUID")
 	proxyHints := flag.String("proxy-hints", "", "Comma-separated fallback ProxyIPs (host:port)")
 	frag := flag.Bool("frag", true, "Enable TLS ClientHello fragmentation")
 	fragMin := flag.Int("frag-min", 20, "Minimum TLS fragment chunk size")
 	fragMax := flag.Int("frag-max", 60, "Maximum TLS fragment chunk size")
 	fragDelay := flag.Int("frag-delay", 10, "Max fragment jitter delay (ms)")
-	maxCarriers := flag.Int("carriers", 8, "Maximum parallel Worker carriers in swarm pool")
+	maxCarriers := flag.Int("carriers", 6, "Maximum parallel Worker carriers in swarm pool")
 	perCarrier := flag.Int("per-carrier", 4, "Maximum concurrent streams per Worker carrier")
 	flag.Parse()
 
@@ -138,31 +216,25 @@ func main() {
 	}
 	masterSecret := proto.DeriveMasterSecret(uuidBytes)
 
-	var hints []string
-	if strings.TrimSpace(*proxyHints) != "" {
-		for _, item := range strings.Split(*proxyHints, ",") {
-			if t := strings.TrimSpace(item); t != "" {
-				hints = append(hints, t)
-			}
-		}
-	}
+	edgeList := splitCSV(*edgeIP)
+	hints := splitCSV(*proxyHints)
 
-	pool := &CarrierPool{
-		cfg: transport.DialConfig{
+	pool := NewCarrierPool(
+		transport.DialConfig{
 			Host:        *host,
 			SNI:         *sni,
-			EdgeIP:      *edgeIP,
 			FragEnabled: *frag,
 			FragMin:     *fragMin,
 			FragMax:     *fragMax,
 			FragDelayMs: *fragDelay,
 			DialTimeout: 10 * time.Second,
 		},
-		masterSecret:  masterSecret,
-		proxyHints:    hints,
-		maxPerCarrier: *perCarrier,
-		maxCarriers:   *maxCarriers,
-	}
+		edgeList,
+		hints,
+		masterSecret,
+		*maxCarriers,
+		*perCarrier,
+	)
 
 	srv := &socks5.Server{
 		ListenAddr: *listen,
@@ -171,8 +243,8 @@ func main() {
 		},
 	}
 
-	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (frag=%v, swarm=%dx%d)",
-		*listen, *host, *frag, *maxCarriers, *perCarrier)
+	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (frag=%v, swarm=%dx%d, edges=%d)",
+		*listen, *host, *frag, *maxCarriers, *perCarrier, len(edgeList))
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("socks5 server error: %v", err)
 	}

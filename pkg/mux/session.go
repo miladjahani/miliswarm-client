@@ -178,6 +178,8 @@ type Session struct {
 
 	ServerCaps byte
 	SoftTTLSec byte
+	createdAt  time.Time
+	draining   atomic.Bool
 
 	mu        sync.RWMutex
 	streams   map[uint16]*Stream
@@ -256,6 +258,7 @@ func NewClientSession(ws *websocket.Conn, masterSecret, nonce16 []byte, proxyHin
 		decoder:     proto.NewFrameDecoder(s2cMask),
 		ServerCaps:  srvCaps,
 		SoftTTLSec:  softTTL,
+		createdAt:   time.Now(),
 		streams:     make(map[uint16]*Stream),
 		nextID:      1,
 		doneCh:      make(chan struct{}),
@@ -306,6 +309,21 @@ func (s *Session) ActiveStreams() int {
 	n := len(s.streams)
 	s.mu.RUnlock()
 	return n
+}
+
+func (s *Session) IsDraining() bool {
+	if s.draining.Load() {
+		return true
+	}
+	if s.SoftTTLSec > 0 && time.Since(s.createdAt) >= time.Duration(s.SoftTTLSec)*time.Second {
+		s.draining.Store(true)
+		return true
+	}
+	return false
+}
+
+func (s *Session) MarkDraining() {
+	s.draining.Store(true)
 }
 
 func (s *Session) IsClosed() bool {
@@ -489,6 +507,7 @@ func (s *Session) handleControl(payload []byte) {
 				mode, rtt, payload[4], payload[5])
 		}
 	case proto.CtrlDrainNow:
+		s.MarkDraining()
 		log.Printf("[stream-0] server requested carrier drain")
 	}
 }
