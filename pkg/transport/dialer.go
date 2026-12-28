@@ -100,7 +100,7 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 	dialer := websocket.Dialer{
 		HandshakeTimeout: timeout,
 		ReadBufferSize:   65536,
-		WriteBufferSize:  65536,
+		WriteBufferSize:  16384,
 		NetDialTLSContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
 			rawDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 			rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
@@ -108,7 +108,7 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 				return nil, err
 			}
 			if tc, ok := rawConn.(*net.TCPConn); ok {
-				_ = tc.SetWriteBuffer(262144)
+				_ = tc.SetWriteBuffer(32768)
 				_ = tc.SetReadBuffer(262144)
 				_ = tc.SetNoDelay(true)
 			}

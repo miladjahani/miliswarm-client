@@ -114,8 +114,8 @@ func (st *Stream) Write(p []byte) (int, error) {
 			return total, io.ErrClosedPipe
 		}
 		chunkLen := len(p) - total
-		if chunkLen > proto.MaxPayloadLen {
-			chunkLen = proto.MaxPayloadLen
+		if chunkLen > 16384 {
+			chunkLen = 16384
 		}
 		if int64(chunkLen) > st.sendWin {
 			chunkLen = int(st.sendWin)
@@ -178,8 +178,9 @@ type Session struct {
 
 	ServerCaps byte
 	SoftTTLSec byte
-	createdAt  time.Time
-	draining   atomic.Bool
+	createdAt   time.Time
+	draining    atomic.Bool
+	txBulkBytes atomic.Int64
 
 	mu        sync.RWMutex
 	streams   map[uint16]*Stream
@@ -326,6 +327,10 @@ func (s *Session) MarkDraining() {
 	s.draining.Store(true)
 }
 
+func (s *Session) IsBulkBusy() bool {
+	return s.txBulkBytes.Load() > 65536
+}
+
 func (s *Session) IsClosed() bool {
 	return s.closed.Load()
 }
@@ -369,6 +374,7 @@ func (s *Session) enqueue(prio int, f proto.Frame) {
 	case 1:
 		s.qP1 = append(s.qP1, f)
 	default:
+		s.txBulkBytes.Add(int64(len(f.Payload)))
 		s.qP2 = append(s.qP2, f)
 	}
 	s.qCond.Signal()
@@ -410,7 +416,7 @@ func (s *Session) popBatch(maxBytes int) []proto.Frame {
 func (s *Session) writeLoop() {
 	defer s.Close()
 	for {
-		frames := s.popBatch(32768)
+		frames := s.popBatch(16384)
 		if len(frames) == 0 {
 			return
 		}
@@ -422,7 +428,7 @@ func (s *Session) writeLoop() {
 			}
 			batch = append(batch, raw...)
 		}
-		_ = s.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		_ = s.ws.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		if err := s.ws.WriteMessage(websocket.BinaryMessage, batch); err != nil {
 			log.Printf("[carrier] write error: %v", err)
 			return

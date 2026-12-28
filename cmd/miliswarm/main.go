@@ -67,7 +67,7 @@ func (p *CarrierPool) findAvailableLocked() *mux.Session {
 	var best *mux.Session
 	bestCount := 1 << 30
 	for _, s := range p.sessions {
-		if s.IsDraining() {
+		if s.IsDraining() || s.IsBulkBusy() {
 			continue
 		}
 		c := s.ActiveStreams()
