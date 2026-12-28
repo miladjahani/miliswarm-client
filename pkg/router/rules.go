@@ -8,15 +8,15 @@ import (
 type Action byte
 
 const (
-	ActionAuto       Action = iota // Direct-First on Worker + automatic Relay failover
-	ActionForceRelay               // Force clean Relay/ProxyIP (AI, sanctioned, CF-sensitive)
+	ActionAuto       Action = iota // Direct-First on Worker + automatic Relay failover (works for Google/Gemini/YouTube/Telegram)
+	ActionForceRelay               // Force clean Relay/ProxyIP (ONLY Cloudflare-fronted AI & sanctioned sites that Workers can't reach directly)
 	ActionBypass                   // Direct local connection (Iranian sites, LAN, localhost)
 )
 
 func (a Action) String() string {
 	switch a {
 	case ActionForceRelay:
-		return "AI/Relay"
+		return "CF-Relay"
 	case ActionBypass:
 		return "Local/Bypass"
 	default:
@@ -24,24 +24,19 @@ func (a Action) String() string {
 	}
 }
 
-var defaultAIDomains = []string{
-	// OpenAI / ChatGPT
+// IMPORTANT: Cloudflare ProxyIPs ONLY proxy traffic for domains hosted behind Cloudflare.
+// Non-Cloudflare sites (like Google/Gemini/AI Studio) MUST use Direct-First (ActionAuto),
+// otherwise ProxyIP returns ERR_SSL_VERSION_OR_CIPHER_MISMATCH.
+var defaultCFRelayDomains = []string{
+	// OpenAI / ChatGPT (Cloudflare-fronted)
 	"openai.com",
 	"chatgpt.com",
 	"oaistatic.com",
 	"oaiusercontent.com",
-	// Anthropic / Claude
+	// Anthropic / Claude (Cloudflare-fronted)
 	"claude.ai",
 	"anthropic.com",
-	// Google AI / Gemini
-	"gemini.google.com",
-	"aistudio.google.com",
-	"generativelanguage.googleapis.com",
-	"notebooklm.google.com",
-	"labs.google",
-	"deepmind.google",
-	// Other AI & Dev platforms
-	"copilot.microsoft.com",
+	// Other Cloudflare-fronted AI & Dev platforms
 	"perplexity.ai",
 	"grok.com",
 	"x.ai",
@@ -51,22 +46,9 @@ var defaultAIDomains = []string{
 	"cursor.sh",
 	"windsurf.com",
 	"codeium.com",
-	"githubcopilot.com",
-	"huggingface.co",
-	// Sanctioned / Geo-sensitive services
-	"spotify.com",
-	"netflix.com",
 	"discord.com",
 	"discordapp.com",
-	"binance.com",
-	"bybit.com",
-	"okx.com",
 	"coinbase.com",
-	"paypal.com",
-	"stripe.com",
-	"wise.com",
-	"docker.io",
-	"docker.com",
 	"npmjs.org",
 }
 
@@ -101,8 +83,8 @@ type Router struct {
 }
 
 func New(bypassIran, aiRouting bool, extraAIDomains []string) *Router {
-	ai := make([]string, 0, len(defaultAIDomains)+len(extraAIDomains))
-	ai = append(ai, defaultAIDomains...)
+	ai := make([]string, 0, len(defaultCFRelayDomains)+len(extraAIDomains))
+	ai = append(ai, defaultCFRelayDomains...)
 	for _, d := range extraAIDomains {
 		if t := normalizeDomain(d); t != "" {
 			ai = append(ai, t)
@@ -142,7 +124,7 @@ func isLocalOrPrivateIP(host string) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
 }
 
-// Decide classifies a destination host into Bypass, ForceRelay (AI/Sanctioned), or Auto.
+// Decide classifies a destination host into Bypass, ForceRelay (Cloudflare-fronted AI/Sanctioned), or Auto.
 func (r *Router) Decide(host string) Action {
 	h := normalizeDomain(host)
 	if h == "" {
