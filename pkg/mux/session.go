@@ -101,8 +101,8 @@ func (st *Stream) Write(p []byte) (int, error) {
 			return total, io.ErrClosedPipe
 		}
 		chunkLen := len(p) - total
-		if chunkLen > 16384 {
-			chunkLen = 16384
+		if chunkLen > proto.MaxPayloadLen {
+			chunkLen = proto.MaxPayloadLen
 		}
 		if int64(chunkLen) > st.sendWin {
 			chunkLen = int(st.sendWin)
@@ -337,11 +337,39 @@ func (s *Session) writeLoop() {
 		}
 		s.qMu.Unlock()
 
-		raw, err := proto.EncodeFrame(s.c2sMask, s.txFirstData, f)
+		batch, err := proto.EncodeFrame(s.c2sMask, s.txFirstData, f)
 		if err != nil {
 			return
 		}
-		if err := s.ws.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+		// Coalesce additional queued frames into a single WebSocket binary message (up to 64 KiB)
+		// to eliminate per-frame syscall & TLS record overhead during uploads.
+		s.qMu.Lock()
+		for len(batch) < 65536 {
+			var next proto.Frame
+			switch {
+			case len(s.qP0) > 0:
+				next = s.qP0[0]
+				s.qP0 = s.qP0[1:]
+			case len(s.qP1) > 0:
+				next = s.qP1[0]
+				s.qP1 = s.qP1[1:]
+			case len(s.qP2) > 0:
+				next = s.qP2[0]
+				s.qP2 = s.qP2[1:]
+			default:
+				goto flushBatch
+			}
+			enc, err := proto.EncodeFrame(s.c2sMask, s.txFirstData, next)
+			if err != nil {
+				s.qMu.Unlock()
+				return
+			}
+			batch = append(batch, enc...)
+		}
+	flushBatch:
+		s.qMu.Unlock()
+
+		if err := s.ws.WriteMessage(websocket.BinaryMessage, batch); err != nil {
 			return
 		}
 	}

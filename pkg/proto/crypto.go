@@ -22,9 +22,9 @@ const (
 	HKDFInfo             = "msw1-session"
 	MaxPayloadLen        = 32768
 	MaxProloguePad       = 512
-	InitialStreamWindow  = 262144 // 256 KiB
-	WindowUpdateThresh   = 131072 // 128 KiB
-	MaxCarrierWindow     = 1048576
+	InitialStreamWindow  = 1048576 // 1 MiB (BDP fix for high-RTT uploads)
+	WindowUpdateThresh   = 262144 // 256 KiB (25% refill)
+	MaxCarrierWindow     = 4194304
 	FirstDataMaskBytes   = 64
 	CarrierModeWSBinary  = byte(0x01)
 	CarrierModeH2Split   = byte(0x02)
