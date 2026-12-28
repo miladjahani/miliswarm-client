@@ -17,6 +17,7 @@ type DialStreamFunc func(host string, port uint16, initData []byte) (io.ReadWrit
 type Server struct {
 	ListenAddr string
 	DialStream DialStreamFunc
+	Verbose    bool
 }
 
 func (s *Server) ListenAndServe() error {
@@ -81,23 +82,53 @@ func (s *Server) handleConn(conn net.Conn) {
 		initData = buf[:n]
 	}
 
+	t0 := time.Now()
 	stream, err := s.DialStream(host, port, initData)
 	if err != nil {
 		log.Printf("[socks5] dial %s:%d failed: %v", host, port, err)
 		return
 	}
 	defer stream.Close()
+	dialMs := time.Since(t0).Milliseconds()
+	if s.Verbose {
+		log.Printf("[socks5] open %s:%d init=%dB rtt=%dms", host, port, len(initData), dialMs)
+	}
 
-	errCh := make(chan error, 2)
+	type copyRes struct {
+		dir string
+		n   int64
+		err error
+	}
+	resCh := make(chan copyRes, 2)
 	go func() {
-		_, e := io.Copy(stream, conn)
-		errCh <- e
+		n, e := io.Copy(stream, conn)
+		resCh <- copyRes{dir: "up", n: n + int64(len(initData)), err: e}
 	}()
 	go func() {
-		_, e := io.Copy(conn, stream)
-		errCh <- e
+		n, e := io.Copy(conn, stream)
+		resCh <- copyRes{dir: "down", n: n, err: e}
 	}()
-	<-errCh
+
+	first := <-resCh
+	var upN, downN int64
+	var upErr, downErr error
+	if first.dir == "up" {
+		upN, upErr = first.n, first.err
+		// Allow downlink to finish draining on clean client half-close
+		if upErr == nil {
+			select {
+			case second := <-resCh:
+				downN, downErr = second.n, second.err
+			case <-time.After(3 * time.Second):
+			}
+		}
+	} else {
+		downN, downErr = first.n, first.err
+	}
+	if s.Verbose {
+		log.Printf("[socks5] close %s:%d up=%dB down=%dB dur=%dms upErr=%v downErr=%v",
+			host, port, upN, downN, time.Since(t0).Milliseconds(), upErr, downErr)
+	}
 }
 
 func readAddress(r io.Reader, atyp byte) (string, uint16, error) {

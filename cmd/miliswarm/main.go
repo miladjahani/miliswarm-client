@@ -15,6 +15,7 @@ import (
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
 	"github.com/miladjahani/miliswarm-client/pkg/socks5"
 	"github.com/miladjahani/miliswarm-client/pkg/transport"
+	"github.com/miladjahani/miliswarm-client/pkg/uri"
 )
 
 // CarrierPool manages a Swarm of Worker carriers with:
@@ -195,41 +196,115 @@ func splitCSV(raw string) []string {
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:10808", "Local SOCKS5 listen address")
-	host := flag.String("host", "", "Cloudflare Worker domain (required)")
+	uriFlag := flag.String("uri", "", "MiLi-Swarm share URI (mili://<uuid>@<host>:443?...)")
+	printURI := flag.Bool("print-uri", false, "Print the resolved mili:// share link on startup")
+	host := flag.String("host", "", "Cloudflare Worker domain (required unless -uri is set)")
 	sni := flag.String("sni", "", "Optional custom SNI (defaults to -host)")
 	edgeIP := flag.String("edge-ip", "", "Optional clean Edge IP or comma-separated IP:Port list")
 	uuidStr := flag.String("uuid", "550e8400-e29b-41d4-a716-446655440000", "MiLi-Swarm UUID")
-	proxyHints := flag.String("proxy-hints", "", "Comma-separated fallback ProxyIPs (host:port)")
+	proxyHints := flag.String("proxy-hints", "", "Comma-separated fallback ProxyIPs (host:port) for Cloudflare-hosted sites")
 	mode := flag.String("mode", "fast", "Transport mode: fast (v1.1 0-RTT Native Pipe) or mux (v1.0 Swarm Mux)")
-	frag := flag.Bool("frag", false, "Enable TLS ClientHello fragmentation")
+	frag := flag.Bool("frag", true, "Enable TLS ClientHello fragmentation (default true)")
 	fragMin := flag.Int("frag-min", 20, "Minimum TLS fragment chunk size")
 	fragMax := flag.Int("frag-max", 60, "Maximum TLS fragment chunk size")
 	fragDelay := flag.Int("frag-delay", 10, "Max fragment jitter delay (ms)")
 	maxCarriers := flag.Int("carriers", 6, "Maximum parallel Worker carriers in swarm pool")
 	perCarrier := flag.Int("per-carrier", 4, "Maximum concurrent streams per Worker carrier")
+	verbose := flag.Bool("verbose", false, "Log per-stream open/close byte counters")
 	flag.Parse()
 
-	if *host == "" {
-		log.Fatal("missing required -host flag (your Cloudflare Worker domain)")
+	// Track which flags were explicitly set on the CLI so they can override -uri values
+	explicit := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
+
+	cfgHost := *host
+	cfgSNI := *sni
+	cfgUUID := *uuidStr
+	cfgMode := *mode
+	cfgFrag := *frag
+	cfgFragMin := *fragMin
+	cfgFragMax := *fragMax
+	cfgFragDelay := *fragDelay
+	edgeList := splitCSV(*edgeIP)
+	hints := splitCSV(*proxyHints)
+	profileName := "MiLi-Swarm"
+
+	if *uriFlag != "" {
+		parsed, err := uri.ParseMiliURI(*uriFlag)
+		if err != nil {
+			log.Fatalf("invalid -uri: %v", err)
+		}
+		profileName = parsed.Name
+		if !explicit["host"] {
+			cfgHost = parsed.Host
+		}
+		if !explicit["sni"] {
+			cfgSNI = parsed.SNI
+		}
+		if !explicit["uuid"] {
+			cfgUUID = parsed.UUID
+		}
+		if !explicit["mode"] {
+			cfgMode = parsed.Mode
+		}
+		if !explicit["frag"] {
+			cfgFrag = parsed.Frag
+		}
+		if !explicit["frag-min"] {
+			cfgFragMin = parsed.FragMin
+		}
+		if !explicit["frag-max"] {
+			cfgFragMax = parsed.FragMax
+		}
+		if !explicit["frag-delay"] {
+			cfgFragDelay = parsed.FragDelay
+		}
+		if !explicit["edge-ip"] && len(parsed.EdgeIPs) > 0 {
+			edgeList = parsed.EdgeIPs
+		}
+		if !explicit["proxy-hints"] && len(parsed.RelayHints) > 0 {
+			hints = parsed.RelayHints
+		}
 	}
 
-	uuidBytes, err := proto.ParseUUID(*uuidStr)
+	if cfgHost == "" {
+		log.Fatal("missing required -host or -uri flag")
+	}
+
+	uuidBytes, err := proto.ParseUUID(cfgUUID)
 	if err != nil {
 		log.Fatalf("invalid -uuid: %v", err)
 	}
 	masterSecret := proto.DeriveMasterSecret(uuidBytes)
 
-	edgeList := splitCSV(*edgeIP)
-	hints := splitCSV(*proxyHints)
+	if *printURI {
+		share := uri.FormatMiliURI(uri.Config{
+			UUID:       cfgUUID,
+			Host:       cfgHost,
+			Port:       443,
+			Mode:       cfgMode,
+			Frag:       cfgFrag,
+			FragMin:    cfgFragMin,
+			FragMax:    cfgFragMax,
+			FragDelay:  cfgFragDelay,
+			EdgeIPs:    edgeList,
+			SNI:        cfgSNI,
+			RelayHints: hints,
+			Name:       profileName,
+		})
+		log.Printf("[miliswarm] share URI: %s", share)
+	}
 
 	pool := NewCarrierPool(
 		transport.DialConfig{
-			Host:        *host,
-			SNI:         *sni,
-			FragEnabled: *frag,
-			FragMin:     *fragMin,
-			FragMax:     *fragMax,
-			FragDelayMs: *fragDelay,
+			Host:        cfgHost,
+			SNI:         cfgSNI,
+			FragEnabled: cfgFrag,
+			FragMin:     cfgFragMin,
+			FragMax:     cfgFragMax,
+			FragDelayMs: cfgFragDelay,
 			DialTimeout: 10 * time.Second,
 		},
 		edgeList,
@@ -243,25 +318,31 @@ func main() {
 	var fpHintIdx uint64
 	srv := &socks5.Server{
 		ListenAddr: *listen,
+		Verbose:    *verbose,
 		DialStream: func(targetHost string, targetPort uint16, initData []byte) (io.ReadWriteCloser, error) {
-			if *mode == "mux" {
+			if cfgMode == "mux" {
 				return pool.OpenStream(targetHost, targetPort, proto.RouteAuto, initData)
 			}
 			cfg := transport.DialConfig{
-				Host:        *host,
-				SNI:         *sni,
-				FragEnabled: *frag,
-				FragMin:     *fragMin,
-				FragMax:     *fragMax,
-				FragDelayMs: *fragDelay,
+				Host:        cfgHost,
+				SNI:         cfgSNI,
+				FragEnabled: cfgFrag,
+				FragMin:     cfgFragMin,
+				FragMax:     cfgFragMax,
+				FragDelayMs: cfgFragDelay,
 				DialTimeout: 10 * time.Second,
 			}
 			if len(edgeList) > 0 {
 				cfg.EdgeIP = edgeList[(atomic.AddUint64(&fpEdgeIdx, 1)-1)%uint64(len(edgeList))]
 			}
+			// Pass up to 2 rotated ProxyIPs in proxyHint for fast Cloudflare-hosted failover
 			proxyHint := ""
-			if len(hints) > 0 {
-				proxyHint = hints[(atomic.AddUint64(&fpHintIdx, 1)-1)%uint64(len(hints))]
+			if len(hints) == 1 {
+				proxyHint = hints[0]
+			} else if len(hints) > 1 {
+				i := (atomic.AddUint64(&fpHintIdx, 1) - 1) % uint64(len(hints))
+				j := (i + 1) % uint64(len(hints))
+				proxyHint = hints[i] + "," + hints[j]
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()
@@ -269,8 +350,8 @@ func main() {
 		},
 	}
 
-	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (mode=%s, frag=%v, edges=%d)",
-		*listen, *host, *mode, *frag, len(edgeList))
+	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (mode=%s, frag=%v, edges=%d, relays=%d)",
+		*listen, cfgHost, cfgMode, cfgFrag, len(edgeList), len(hints))
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("socks5 server error: %v", err)
 	}

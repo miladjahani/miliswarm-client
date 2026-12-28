@@ -193,6 +193,8 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 				return nil, err
 			}
 			if tc, ok := rawConn.(*net.TCPConn); ok {
+				_ = tc.SetWriteBuffer(65536)
+				_ = tc.SetReadBuffer(262144)
 				_ = tc.SetNoDelay(true)
 			}
 			var baseConn net.Conn = rawConn
@@ -286,7 +288,10 @@ func (c *Conn) Read(p []byte) (int, error) {
 	for {
 		msgType, data, err := c.ws.ReadMessage()
 		if err != nil {
-			return 0, io.EOF
+			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				return 0, io.EOF
+			}
+			return 0, err
 		}
 		if msgType != websocket.BinaryMessage || len(data) == 0 {
 			continue
@@ -310,24 +315,33 @@ func (c *Conn) Write(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 
-	var toSend []byte
-	if c.outMaskRem > 0 {
-		toSend = make([]byte, len(p))
-		copy(toSend, p)
-		n := c.outMaskRem
-		if len(toSend) < n {
-			n = len(toSend)
+	const maxFrame = 16384
+	written := 0
+	for written < len(p) {
+		end := written + maxFrame
+		if end > len(p) {
+			end = len(p)
 		}
-		c.c2sMask.XORInPlace(toSend[:n])
-		c.outMaskRem -= n
-	} else {
-		toSend = p
+		chunk := p[written:end]
+		var toSend []byte
+		if c.outMaskRem > 0 {
+			toSend = make([]byte, len(chunk))
+			copy(toSend, chunk)
+			n := c.outMaskRem
+			if len(toSend) < n {
+				n = len(toSend)
+			}
+			c.c2sMask.XORInPlace(toSend[:n])
+			c.outMaskRem -= n
+		} else {
+			toSend = chunk
+		}
+		if err := c.ws.WriteMessage(websocket.BinaryMessage, toSend); err != nil {
+			return written, err
+		}
+		written = end
 	}
-
-	if err := c.ws.WriteMessage(websocket.BinaryMessage, toSend); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return written, nil
 }
 
 func (c *Conn) Close() error {
