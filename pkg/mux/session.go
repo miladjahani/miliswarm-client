@@ -301,6 +301,13 @@ func (s *Session) keepaliveLoop() {
 	}
 }
 
+func (s *Session) ActiveStreams() int {
+	s.mu.RLock()
+	n := len(s.streams)
+	s.mu.RUnlock()
+	return n
+}
+
 func (s *Session) IsClosed() bool {
 	return s.closed.Load()
 }
