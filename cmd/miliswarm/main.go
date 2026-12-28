@@ -18,6 +18,7 @@ import (
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
 	"github.com/miladjahani/miliswarm-client/pkg/router"
 	"github.com/miladjahani/miliswarm-client/pkg/socks5"
+	"github.com/miladjahani/miliswarm-client/pkg/socks5client"
 	"github.com/miladjahani/miliswarm-client/pkg/transport"
 	"github.com/miladjahani/miliswarm-client/pkg/uri"
 )
@@ -219,6 +220,7 @@ func main() {
 	bypassIR := flag.Bool("bypass-ir", true, "Bypass tunnel directly for .ir and local LAN addresses")
 	aiRouting := flag.Bool("ai-routing", true, "Force clean Relay/ProxyIP route for AI & sanctioned domains")
 	aiDomains := flag.String("ai-domains", "", "Extra comma-separated domains to force through AI/Relay route")
+	aiSocks := flag.String("ai-socks", "", "Optional upstream SOCKS5 (e.g. Psiphon/Tor/Proton) strictly for AI & geo-blocked sites")
 	verbose := flag.Bool("verbose", false, "Log per-stream open/close byte counters")
 	flag.Parse()
 
@@ -357,6 +359,11 @@ func main() {
 					}
 				}
 				return directConn, nil
+			}
+
+			if *aiSocks != "" && (action == router.ActionForceRelay || targetHost == "gemini.google.com" || targetHost == "aistudio.google.com" || targetHost == "notebooklm.google.com") {
+				log.Printf("[route] AI-Exit(%s) -> %s:%d", *aiSocks, targetHost, targetPort)
+				return socks5client.Dial(*aiSocks, targetHost, targetPort, initData, 10*time.Second)
 			}
 
 			routeHint := byte(proto.RouteAuto)
