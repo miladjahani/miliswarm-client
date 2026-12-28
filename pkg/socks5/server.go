@@ -9,11 +9,10 @@ import (
 	"net"
 	"time"
 
-	"github.com/miladjahani/miliswarm-client/pkg/mux"
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
 )
 
-type DialStreamFunc func(host string, port uint16, initData []byte) (*mux.Stream, error)
+type DialStreamFunc func(host string, port uint16, initData []byte) (io.ReadWriteCloser, error)
 
 type Server struct {
 	ListenAddr string

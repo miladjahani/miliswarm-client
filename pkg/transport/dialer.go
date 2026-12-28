@@ -29,7 +29,7 @@ type DialResult struct {
 	Nonce16 []byte
 }
 
-func dialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.UConn, error) {
+func DialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.UConn, error) {
 	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
 	if err != nil {
 		return nil, fmt.Errorf("utls spec error: %w", err)
@@ -118,7 +118,7 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 				baseConn = NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
 			}
 
-			uConn, err := dialUTLSHTTP11(dialCtx, baseConn, sni)
+			uConn, err := DialUTLSHTTP11(dialCtx, baseConn, sni)
 			if err != nil {
 				rawConn.Close()
 				return nil, err

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"io"
+	"github.com/miladjahani/miliswarm-client/pkg/fastpath"
 	"github.com/miladjahani/miliswarm-client/pkg/mux"
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
 	"github.com/miladjahani/miliswarm-client/pkg/socks5"
@@ -198,7 +200,8 @@ func main() {
 	edgeIP := flag.String("edge-ip", "", "Optional clean Edge IP or comma-separated IP:Port list")
 	uuidStr := flag.String("uuid", "550e8400-e29b-41d4-a716-446655440000", "MiLi-Swarm UUID")
 	proxyHints := flag.String("proxy-hints", "", "Comma-separated fallback ProxyIPs (host:port)")
-	frag := flag.Bool("frag", true, "Enable TLS ClientHello fragmentation")
+	mode := flag.String("mode", "fast", "Transport mode: fast (v1.1 0-RTT Native Pipe) or mux (v1.0 Swarm Mux)")
+	frag := flag.Bool("frag", false, "Enable TLS ClientHello fragmentation")
 	fragMin := flag.Int("frag-min", 20, "Minimum TLS fragment chunk size")
 	fragMax := flag.Int("frag-max", 60, "Maximum TLS fragment chunk size")
 	fragDelay := flag.Int("frag-delay", 10, "Max fragment jitter delay (ms)")
@@ -236,15 +239,38 @@ func main() {
 		*perCarrier,
 	)
 
+	var fpEdgeIdx uint64
+	var fpHintIdx uint64
 	srv := &socks5.Server{
 		ListenAddr: *listen,
-		DialStream: func(targetHost string, targetPort uint16, initData []byte) (*mux.Stream, error) {
-			return pool.OpenStream(targetHost, targetPort, proto.RouteAuto, initData)
+		DialStream: func(targetHost string, targetPort uint16, initData []byte) (io.ReadWriteCloser, error) {
+			if *mode == "mux" {
+				return pool.OpenStream(targetHost, targetPort, proto.RouteAuto, initData)
+			}
+			cfg := transport.DialConfig{
+				Host:        *host,
+				SNI:         *sni,
+				FragEnabled: *frag,
+				FragMin:     *fragMin,
+				FragMax:     *fragMax,
+				FragDelayMs: *fragDelay,
+				DialTimeout: 10 * time.Second,
+			}
+			if len(edgeList) > 0 {
+				cfg.EdgeIP = edgeList[(atomic.AddUint64(&fpEdgeIdx, 1)-1)%uint64(len(edgeList))]
+			}
+			proxyHint := ""
+			if len(hints) > 0 {
+				proxyHint = hints[(atomic.AddUint64(&fpHintIdx, 1)-1)%uint64(len(hints))]
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			return fastpath.Dial(ctx, cfg, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
 		},
 	}
 
-	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (frag=%v, swarm=%dx%d, edges=%d)",
-		*listen, *host, *frag, *maxCarriers, *perCarrier, len(edgeList))
+	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (mode=%s, frag=%v, edges=%d)",
+		*listen, *host, *mode, *frag, len(edgeList))
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("socks5 server error: %v", err)
 	}
