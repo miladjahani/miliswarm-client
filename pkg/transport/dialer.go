@@ -1,0 +1,100 @@
+package transport
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/miladjahani/miliswarm-client/pkg/proto"
+	utls "github.com/refraction-networking/utls"
+)
+
+type DialConfig struct {
+	Host        string // Worker domain (Host header + default SNI)
+	SNI         string // Optional custom SNI (defaults to Host)
+	EdgeIP      string // Optional clean Edge IP:Port (defaults to Host:443)
+	FragEnabled bool
+	FragMin     int
+	FragMax     int
+	FragDelayMs int
+	DialTimeout time.Duration
+}
+
+type DialResult struct {
+	WS      *websocket.Conn
+	Nonce16 []byte
+}
+
+func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, error) {
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+
+	sni := cfg.SNI
+	if sni == "" {
+		sni = cfg.Host
+	}
+	targetAddr := cfg.EdgeIP
+	if targetAddr == "" {
+		targetAddr = net.JoinHostPort(cfg.Host, "443")
+	} else if _, _, err := net.SplitHostPort(targetAddr); err != nil {
+		targetAddr = net.JoinHostPort(targetAddr, "443")
+	}
+
+	timeout := cfg.DialTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	path, cookie := proto.BuildStegoRequestMeta(nonce)
+	wsURL := fmt.Sprintf("wss://%s%s", cfg.Host, path)
+
+	headers := http.Header{}
+	headers.Set("Host", cfg.Host)
+	headers.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	if cookie != "" {
+		headers.Set("Cookie", cookie)
+	}
+
+	dialer := websocket.Dialer{
+		HandshakeTimeout: timeout,
+		NetDialTLSContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+			rawDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+			rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
+			if err != nil {
+				return nil, err
+			}
+			var baseConn net.Conn = rawConn
+			if cfg.FragEnabled {
+				delay := time.Duration(cfg.FragDelayMs) * time.Millisecond
+				baseConn = NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
+			}
+
+			uConn := utls.UClient(baseConn, &utls.Config{
+				ServerName:         sni,
+				InsecureSkipVerify: false,
+				NextProtos:         []string{"http/1.1"},
+			}, utls.HelloChrome_Auto)
+
+			if err := uConn.HandshakeContext(dialCtx); err != nil {
+				rawConn.Close()
+				return nil, err
+			}
+			return uConn, nil
+		},
+	}
+
+	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	if err != nil {
+		if resp != nil {
+			return nil, fmt.Errorf("ws dial failed (HTTP %d): %w", resp.StatusCode, err)
+		}
+		return nil, err
+	}
+	return &DialResult{WS: ws, Nonce16: nonce}, nil
+}
