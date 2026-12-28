@@ -1,12 +1,17 @@
 package socks5
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
@@ -14,6 +19,8 @@ import (
 
 type DialStreamFunc func(host string, port uint16, initData []byte) (io.ReadWriteCloser, error)
 
+// Server is a Mixed SOCKS5 + HTTP/HTTPS CONNECT local proxy listener.
+// Windows 11 System Proxy (HTTP) and Telegram Desktop (SOCKS5) can share the same port.
 type Server struct {
 	ListenAddr string
 	DialStream DialStreamFunc
@@ -39,13 +46,27 @@ func (s *Server) ListenAndServe() error {
 func (s *Server) handleConn(conn net.Conn) {
 	defer conn.Close()
 
+	br := bufio.NewReaderSize(conn, 8192)
+	firstByte, err := br.Peek(1)
+	if err != nil {
+		return
+	}
+
+	if firstByte[0] == 0x05 {
+		s.handleSOCKS5(conn, br)
+		return
+	}
+	s.handleHTTP(conn, br)
+}
+
+func (s *Server) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 	// 1. Greeting: VER(1) NMETHODS(1) METHODS(N)
 	hdr := make([]byte, 2)
-	if _, err := io.ReadFull(conn, hdr); err != nil || hdr[0] != 0x05 {
+	if _, err := io.ReadFull(br, hdr); err != nil || hdr[0] != 0x05 {
 		return
 	}
 	methods := make([]byte, hdr[1])
-	if _, err := io.ReadFull(conn, methods); err != nil {
+	if _, err := io.ReadFull(br, methods); err != nil {
 		return
 	}
 	// Reply NO AUTH (0x00)
@@ -55,43 +76,93 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	// 2. Request: VER(1) CMD(1) RSV(1) ATYP(1) DST.ADDR DST.PORT(2)
 	req := make([]byte, 4)
-	if _, err := io.ReadFull(conn, req); err != nil || req[0] != 0x05 || req[1] != 0x01 {
+	if _, err := io.ReadFull(br, req); err != nil || req[0] != 0x05 || req[1] != 0x01 {
 		_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 
-	host, port, err := readAddress(conn, req[3])
+	host, port, err := readAddress(br, req[3])
 	if err != nil {
 		_, _ = conn.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 
 	// Reply success immediately so the local app sends its first packet (e.g. TLS ClientHello)
-	// which we pack into the 0-RTT OPEN frame!
+	// which we pack into the 0-RTT initial payload!
 	if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
 
-	// Peek up to 4 KiB within 80ms for 0-RTT initial payload
-	var initData []byte
-	buf := make([]byte, 4096)
-	_ = conn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
-	n, _ := conn.Read(buf)
-	_ = conn.SetReadDeadline(time.Time{})
-	if n > 0 {
-		initData = buf[:n]
+	initData := peekInitData(conn, br)
+	s.bridge(conn, br, host, port, initData)
+}
+
+func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader) {
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return
 	}
 
+	if req.Method == http.MethodConnect {
+		host, port, err := parseHostPort(req.Host, 443)
+		if err != nil {
+			_, _ = conn.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+			return
+		}
+		if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			return
+		}
+		initData := peekInitData(conn, br)
+		s.bridge(conn, br, host, port, initData)
+		return
+	}
+
+	// Plain HTTP proxy request (e.g. http://example.com/path)
+	targetHost := req.Host
+	if targetHost == "" && req.URL != nil {
+		targetHost = req.URL.Host
+	}
+	host, port, err := parseHostPort(targetHost, 80)
+	if err != nil {
+		_, _ = conn.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+		return
+	}
+
+	req.RequestURI = ""
+	req.URL.Scheme = ""
+	req.URL.Host = ""
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+
+	var buf bytes.Buffer
+	if err := req.Write(&buf); err != nil {
+		return
+	}
+	s.bridge(conn, br, host, port, buf.Bytes())
+}
+
+func peekInitData(conn net.Conn, br *bufio.Reader) []byte {
+	buf := make([]byte, 4096)
+	_ = conn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	n, _ := br.Read(buf)
+	_ = conn.SetReadDeadline(time.Time{})
+	if n > 0 {
+		return buf[:n]
+	}
+	return nil
+}
+
+func (s *Server) bridge(conn net.Conn, br *bufio.Reader, host string, port uint16, initData []byte) {
 	t0 := time.Now()
 	stream, err := s.DialStream(host, port, initData)
 	if err != nil {
-		log.Printf("[socks5] dial %s:%d failed: %v", host, port, err)
+		log.Printf("[proxy] dial %s:%d failed: %v", host, port, err)
 		return
 	}
 	defer stream.Close()
 	dialMs := time.Since(t0).Milliseconds()
 	if s.Verbose {
-		log.Printf("[socks5] open %s:%d init=%dB rtt=%dms", host, port, len(initData), dialMs)
+		log.Printf("[proxy] open %s:%d init=%dB rtt=%dms", host, port, len(initData), dialMs)
 	}
 
 	type copyRes struct {
@@ -101,7 +172,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 	resCh := make(chan copyRes, 2)
 	go func() {
-		n, e := io.Copy(stream, conn)
+		n, e := io.Copy(stream, br)
 		resCh <- copyRes{dir: "up", n: n + int64(len(initData)), err: e}
 	}()
 	go func() {
@@ -114,7 +185,6 @@ func (s *Server) handleConn(conn net.Conn) {
 	var upErr, downErr error
 	if first.dir == "up" {
 		upN, upErr = first.n, first.err
-		// Allow downlink to finish draining on clean client half-close
 		if upErr == nil {
 			select {
 			case second := <-resCh:
@@ -126,9 +196,26 @@ func (s *Server) handleConn(conn net.Conn) {
 		downN, downErr = first.n, first.err
 	}
 	if s.Verbose {
-		log.Printf("[socks5] close %s:%d up=%dB down=%dB dur=%dms upErr=%v downErr=%v",
+		log.Printf("[proxy] close %s:%d up=%dB down=%dB dur=%dms upErr=%v downErr=%v",
 			host, port, upN, downN, time.Since(t0).Milliseconds(), upErr, downErr)
 	}
+}
+
+func parseHostPort(raw string, defaultPort uint16) (string, uint16, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", 0, errors.New("empty host")
+	}
+	if h, pStr, err := net.SplitHostPort(raw); err == nil {
+		p, err := strconv.Atoi(pStr)
+		if err != nil || p < 1 || p > 65535 {
+			return "", 0, fmt.Errorf("invalid port %q", pStr)
+		}
+		return h, uint16(p), nil
+	}
+	// No port specified
+	h := strings.Trim(raw, "[]")
+	return h, defaultPort, nil
 }
 
 func readAddress(r io.Reader, atyp byte) (string, uint16, error) {

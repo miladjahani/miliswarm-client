@@ -10,10 +10,13 @@ import (
 	"time"
 
 	"io"
+	"net"
+	"strconv"
 	"github.com/miladjahani/miliswarm-client/pkg/fastpath"
 	"github.com/miladjahani/miliswarm-client/pkg/h2stream"
 	"github.com/miladjahani/miliswarm-client/pkg/mux"
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
+	"github.com/miladjahani/miliswarm-client/pkg/router"
 	"github.com/miladjahani/miliswarm-client/pkg/socks5"
 	"github.com/miladjahani/miliswarm-client/pkg/transport"
 	"github.com/miladjahani/miliswarm-client/pkg/uri"
@@ -213,6 +216,9 @@ func main() {
 	fragDelay := flag.Int("frag-delay", 10, "Max fragment jitter delay (ms)")
 	maxCarriers := flag.Int("carriers", 6, "Maximum parallel Worker carriers in swarm pool")
 	perCarrier := flag.Int("per-carrier", 4, "Maximum concurrent streams per Worker carrier")
+	bypassIR := flag.Bool("bypass-ir", true, "Bypass tunnel directly for .ir and local LAN addresses")
+	aiRouting := flag.Bool("ai-routing", true, "Force clean Relay/ProxyIP route for AI & sanctioned domains")
+	aiDomains := flag.String("ai-domains", "", "Extra comma-separated domains to force through AI/Relay route")
 	verbose := flag.Bool("verbose", false, "Log per-stream open/close byte counters")
 	flag.Parse()
 
@@ -327,14 +333,40 @@ func main() {
 		*perCarrier,
 	)
 
+	smartRouter := router.New(*bypassIR, *aiRouting, splitCSV(*aiDomains))
+
 	var fpEdgeIdx uint64
 	var fpHintIdx uint64
 	srv := &socks5.Server{
 		ListenAddr: *listen,
 		Verbose:    *verbose,
 		DialStream: func(targetHost string, targetPort uint16, initData []byte) (io.ReadWriteCloser, error) {
+			action := smartRouter.Decide(targetHost)
+			if action == router.ActionBypass {
+				if *verbose {
+					log.Printf("[route] Local/Bypass -> %s:%d", targetHost, targetPort)
+				}
+				directConn, err := net.DialTimeout("tcp", net.JoinHostPort(targetHost, strconv.Itoa(int(targetPort))), 8*time.Second)
+				if err != nil {
+					return nil, err
+				}
+				if len(initData) > 0 {
+					if _, err := directConn.Write(initData); err != nil {
+						_ = directConn.Close()
+						return nil, err
+					}
+				}
+				return directConn, nil
+			}
+
+			routeHint := byte(proto.RouteAuto)
+			if action == router.ActionForceRelay {
+				routeHint = proto.RouteForceProxy
+				log.Printf("[route] AI/Relay -> %s:%d", targetHost, targetPort)
+			}
+
 			if cfgMode == "mux" {
-				return pool.OpenStream(targetHost, targetPort, proto.RouteAuto, initData)
+				return pool.OpenStream(targetHost, targetPort, routeHint, initData)
 			}
 			// Pass up to 2 rotated ProxyIPs in proxyHint for fast Cloudflare-hosted failover
 			proxyHint := ""
@@ -371,15 +403,15 @@ func main() {
 				c := buildCfg(cand)
 				switch cfgMode {
 				case "h2":
-					return h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+					return h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 				case "auto":
-					conn, err := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+					conn, err := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 					if err == nil {
 						return conn, nil
 					}
-					return h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+					return h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 				default:
-					return fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, proto.RouteAuto, proxyHint, initData)
+					return fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 				}
 			}
 
@@ -391,8 +423,8 @@ func main() {
 		},
 	}
 
-	log.Printf("[miliswarm] SOCKS5 listening on %s -> %s (mode=%s, frag=%v, morph=%v, race=%dms, edges=%d, relays=%d)",
-		*listen, cfgHost, cfgMode, cfgFrag, cfgMorph, cfgRaceMs, len(edgeList), len(hints))
+	log.Printf("[miliswarm] Mixed SOCKS5+HTTP listening on %s -> %s (mode=%s, frag=%v, morph=%v, race=%dms, ai=%v, bypassIR=%v, edges=%d, relays=%d)",
+		*listen, cfgHost, cfgMode, cfgFrag, cfgMorph, cfgRaceMs, *aiRouting, *bypassIR, len(edgeList), len(hints))
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("socks5 server error: %v", err)
 	}
