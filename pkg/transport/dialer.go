@@ -29,6 +29,42 @@ type DialResult struct {
 	Nonce16 []byte
 }
 
+func dialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.UConn, error) {
+	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
+	if err != nil {
+		return nil, fmt.Errorf("utls spec error: %w", err)
+	}
+	// Force ALPN to http/1.1 so Cloudflare does not negotiate h2 for WebSocket Upgrade.
+	// HelloChrome_Auto otherwise ignores utls.Config.NextProtos and advertises ["h2", "http/1.1"].
+	foundALPN := false
+	for _, ext := range spec.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = []string{"http/1.1"}
+			foundALPN = true
+			break
+		}
+	}
+	if !foundALPN {
+		spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{
+			AlpnProtocols: []string{"http/1.1"},
+		})
+	}
+
+	uConn := utls.UClient(baseConn, &utls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: false,
+		NextProtos:         []string{"http/1.1"},
+	}, utls.HelloCustom)
+
+	if err := uConn.ApplyPreset(&spec); err != nil {
+		return nil, fmt.Errorf("utls apply preset error: %w", err)
+	}
+	if err := uConn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	return uConn, nil
+}
+
 func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, error) {
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
@@ -75,13 +111,8 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 				baseConn = NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
 			}
 
-			uConn := utls.UClient(baseConn, &utls.Config{
-				ServerName:         sni,
-				InsecureSkipVerify: false,
-				NextProtos:         []string{"http/1.1"},
-			}, utls.HelloChrome_Auto)
-
-			if err := uConn.HandshakeContext(dialCtx); err != nil {
+			uConn, err := dialUTLSHTTP11(dialCtx, baseConn, sni)
+			if err != nil {
 				rawConn.Close()
 				return nil, err
 			}
