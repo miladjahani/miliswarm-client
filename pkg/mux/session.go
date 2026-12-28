@@ -14,65 +14,76 @@ import (
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
 )
 
-type queuedFrame struct {
-	prio  int
-	frame proto.Frame
-}
-
 type Stream struct {
-	id         uint16
-	session    *Session
-	rxCh       chan []byte
-	rxBuf      []byte
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	doneCh     chan struct{}
-	sendWinMu  sync.Mutex
-	sendWin    int64
-	sendCond   *sync.Cond
-	recvAccum  int64
+	id        uint16
+	session   *Session
+	closed    atomic.Bool
+	closeOnce sync.Once
+
+	rxMu     sync.Mutex
+	rxCond   *sync.Cond
+	rxQueue  [][]byte
+	rxBuf    []byte
+	rxClosed bool
+
+	sendWinMu sync.Mutex
+	sendWin   int64
+	sendCond  *sync.Cond
+
+	recvMu    sync.Mutex
+	recvAccum int64
 }
 
 func newStream(id uint16, s *Session) *Stream {
 	st := &Stream{
 		id:      id,
 		session: s,
-		rxCh:    make(chan []byte, 64),
-		doneCh:  make(chan struct{}),
 		sendWin: proto.InitialStreamWindow,
 	}
+	st.rxCond = sync.NewCond(&st.rxMu)
 	st.sendCond = sync.NewCond(&st.sendWinMu)
 	return st
 }
 
-func (st *Stream) Read(p []byte) (int, error) {
-	if len(st.rxBuf) > 0 {
-		n := copy(p, st.rxBuf)
-		st.rxBuf = st.rxBuf[n:]
-		st.creditRecv(n)
-		return n, nil
+// pushRX is non-blocking so Session.readLoop can NEVER deadlock on a slow local stream.
+func (st *Stream) pushRX(chunk []byte) {
+	st.rxMu.Lock()
+	if !st.rxClosed {
+		st.rxQueue = append(st.rxQueue, chunk)
+		st.rxCond.Signal()
 	}
-	select {
-	case chunk, ok := <-st.rxCh:
-		if !ok {
-			return 0, io.EOF
-		}
-		n := copy(p, chunk)
-		if n < len(chunk) {
-			st.rxBuf = chunk[n:]
-		}
-		st.creditRecv(n)
-		return n, nil
-	case <-st.doneCh:
+	st.rxMu.Unlock()
+}
+
+func (st *Stream) Read(p []byte) (int, error) {
+	st.rxMu.Lock()
+	for len(st.rxBuf) == 0 && len(st.rxQueue) == 0 && !st.rxClosed {
+		st.rxCond.Wait()
+	}
+	if len(st.rxBuf) == 0 && len(st.rxQueue) == 0 {
+		st.rxMu.Unlock()
 		return 0, io.EOF
 	}
+	if len(st.rxBuf) == 0 {
+		st.rxBuf = st.rxQueue[0]
+		st.rxQueue[0] = nil
+		st.rxQueue = st.rxQueue[1:]
+	}
+	n := copy(p, st.rxBuf)
+	st.rxBuf = st.rxBuf[n:]
+	st.rxMu.Unlock()
+
+	st.creditRecv(n)
+	return n, nil
 }
 
 func (st *Stream) creditRecv(n int) {
+	st.recvMu.Lock()
 	st.recvAccum += int64(n)
 	if st.recvAccum >= proto.WindowUpdateThresh {
 		inc := uint32(st.recvAccum)
 		st.recvAccum = 0
+		st.recvMu.Unlock()
 		buf := make([]byte, 4)
 		binary.BigEndian.PutUint32(buf, inc)
 		st.session.enqueue(0, proto.Frame{
@@ -80,7 +91,9 @@ func (st *Stream) creditRecv(n int) {
 			Cmd:      proto.CmdWindowUpdate,
 			Payload:  buf,
 		})
+		return
 	}
+	st.recvMu.Unlock()
 }
 
 func (st *Stream) Write(p []byte) (int, error) {
@@ -129,7 +142,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 func (st *Stream) Close() error {
 	st.closeOnce.Do(func() {
 		st.closed.Store(true)
-		close(st.doneCh)
+		st.rxMu.Lock()
+		st.rxClosed = true
+		st.rxCond.Broadcast()
+		st.rxMu.Unlock()
 		st.sendWinMu.Lock()
 		st.sendCond.Broadcast()
 		st.sendWinMu.Unlock()
@@ -142,11 +158,13 @@ func (st *Stream) Close() error {
 func (st *Stream) remoteClose() {
 	st.closeOnce.Do(func() {
 		st.closed.Store(true)
-		close(st.doneCh)
+		st.rxMu.Lock()
+		st.rxClosed = true
+		st.rxCond.Broadcast()
+		st.rxMu.Unlock()
 		st.sendWinMu.Lock()
 		st.sendCond.Broadcast()
 		st.sendWinMu.Unlock()
-		close(st.rxCh)
 	})
 }
 
@@ -195,7 +213,7 @@ func NewClientSession(ws *websocket.Conn, masterSecret, nonce16 []byte, proxyHin
 
 	var rb [1]byte
 	_, _ = rand.Read(rb[:])
-	padLen := uint16(16 + int(rb[0]%48)) // 16..63 random prologue bytes
+	padLen := uint16(16 + int(rb[0]%48))
 
 	prologue, err := proto.BuildClientPrologue(
 		keys,
@@ -250,6 +268,7 @@ func NewClientSession(ws *websocket.Conn, masterSecret, nonce16 []byte, proxyHin
 
 	go s.writeLoop()
 	go s.readLoop()
+	go s.keepaliveLoop()
 
 	if len(proxyHints) > 0 {
 		s.enqueue(0, proto.Frame{
@@ -262,6 +281,26 @@ func NewClientSession(ws *websocket.Conn, masterSecret, nonce16 []byte, proxyHin
 	return s, nil
 }
 
+func (s *Session) keepaliveLoop() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.doneCh:
+			return
+		case t := <-ticker.C:
+			buf := make([]byte, 9)
+			buf[0] = proto.CtrlPing
+			binary.BigEndian.PutUint64(buf[1:9], uint64(t.UnixMilli()))
+			s.enqueue(0, proto.Frame{
+				StreamID: 0,
+				Cmd:      proto.CmdCtrl,
+				Payload:  buf,
+			})
+		}
+	}
+}
+
 func (s *Session) IsClosed() bool {
 	return s.closed.Load()
 }
@@ -270,7 +309,6 @@ func (s *Session) OpenStream(host string, port uint16, routeHint byte, initData 
 	if s.closed.Load() {
 		return nil, errors.New("session closed")
 	}
-	// Odd stream IDs for client-initiated streams
 	idVal := atomic.AddUint32(&s.nextID, 2) - 2
 	id := uint16(idVal)
 	if id == 0 {
@@ -312,17 +350,18 @@ func (s *Session) enqueue(prio int, f proto.Frame) {
 	s.qMu.Unlock()
 }
 
-func (s *Session) writeLoop() {
-	defer s.Close()
-	for {
-		s.qMu.Lock()
-		for len(s.qP0) == 0 && len(s.qP1) == 0 && len(s.qP2) == 0 && !s.closed.Load() {
-			s.qCond.Wait()
-		}
-		if s.closed.Load() {
-			s.qMu.Unlock()
-			return
-		}
+func (s *Session) popBatch(maxBytes int) []proto.Frame {
+	s.qMu.Lock()
+	defer s.qMu.Unlock()
+	for len(s.qP0) == 0 && len(s.qP1) == 0 && len(s.qP2) == 0 && !s.closed.Load() {
+		s.qCond.Wait()
+	}
+	if s.closed.Load() {
+		return nil
+	}
+	var out []proto.Frame
+	total := 0
+	for len(out) == 0 || total < maxBytes {
 		var f proto.Frame
 		switch {
 		case len(s.qP0) > 0:
@@ -331,45 +370,36 @@ func (s *Session) writeLoop() {
 		case len(s.qP1) > 0:
 			f = s.qP1[0]
 			s.qP1 = s.qP1[1:]
-		default:
+		case len(s.qP2) > 0:
 			f = s.qP2[0]
 			s.qP2 = s.qP2[1:]
+		default:
+			return out
 		}
-		s.qMu.Unlock()
+		out = append(out, f)
+		total += 6 + len(f.Payload)
+	}
+	return out
+}
 
-		batch, err := proto.EncodeFrame(s.c2sMask, s.txFirstData, f)
-		if err != nil {
+func (s *Session) writeLoop() {
+	defer s.Close()
+	for {
+		frames := s.popBatch(32768)
+		if len(frames) == 0 {
 			return
 		}
-		// Coalesce additional queued frames into a single WebSocket binary message (up to 64 KiB)
-		// to eliminate per-frame syscall & TLS record overhead during uploads.
-		s.qMu.Lock()
-		for len(batch) < 65536 {
-			var next proto.Frame
-			switch {
-			case len(s.qP0) > 0:
-				next = s.qP0[0]
-				s.qP0 = s.qP0[1:]
-			case len(s.qP1) > 0:
-				next = s.qP1[0]
-				s.qP1 = s.qP1[1:]
-			case len(s.qP2) > 0:
-				next = s.qP2[0]
-				s.qP2 = s.qP2[1:]
-			default:
-				goto flushBatch
-			}
-			enc, err := proto.EncodeFrame(s.c2sMask, s.txFirstData, next)
+		var batch []byte
+		for _, f := range frames {
+			raw, err := proto.EncodeFrame(s.c2sMask, s.txFirstData, f)
 			if err != nil {
-				s.qMu.Unlock()
 				return
 			}
-			batch = append(batch, enc...)
+			batch = append(batch, raw...)
 		}
-	flushBatch:
-		s.qMu.Unlock()
-
+		_ = s.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if err := s.ws.WriteMessage(websocket.BinaryMessage, batch); err != nil {
+			log.Printf("[carrier] write error: %v", err)
 			return
 		}
 	}
@@ -380,6 +410,7 @@ func (s *Session) readLoop() {
 	for {
 		msgType, data, err := s.ws.ReadMessage()
 		if err != nil {
+			log.Printf("[carrier] read closed: %v", err)
 			return
 		}
 		if msgType != websocket.BinaryMessage {
@@ -389,6 +420,7 @@ func (s *Session) readLoop() {
 		for {
 			f, err := s.decoder.NextFrame()
 			if err != nil {
+				log.Printf("[carrier] decode error: %v", err)
 				return
 			}
 			if f == nil {
@@ -418,10 +450,7 @@ func (s *Session) dispatch(f *proto.Frame) {
 	switch f.Cmd {
 	case proto.CmdData:
 		if len(f.Payload) > 0 {
-			select {
-			case st.rxCh <- f.Payload:
-			case <-st.doneCh:
-			}
+			st.pushRX(f.Payload)
 		}
 	case proto.CmdWindowUpdate:
 		if len(f.Payload) >= 4 {
