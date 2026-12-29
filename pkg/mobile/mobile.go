@@ -78,6 +78,7 @@ func Start(miliURI, listenAddr, aiSocks string) error {
 	smartRouter := router.New(true, true, nil)
 	var fpEdgeIdx uint64
 	var fpHintIdx uint64
+	edgeHealth := fastpath.NewEdgeTracker()
 
 	srv := &socks5.Server{
 		ListenAddr: listenAddr,
@@ -129,14 +130,21 @@ func Start(miliURI, listenAddr, aiSocks string) error {
 					FragMax:      cfg.FragMax,
 					FragDelayMs:  cfg.FragDelay,
 					MorphEnabled: cfg.Morph,
+					DialMode:     cfg.DialMode,
 					DialTimeout:  10 * time.Second,
 				}
 				if len(cfg.EdgeIPs) > 0 {
-					tc.EdgeIP = cfg.EdgeIPs[(baseIdx+uint64(cand))%uint64(len(cfg.EdgeIPs))]
+					tc.EdgeIP = edgeHealth.Pick(cfg.EdgeIPs, baseIdx, cand)
 				}
 				conn, err := fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 				if err != nil {
+					if tc.EdgeIP != "" && dctx.Err() == nil {
+						edgeHealth.Penalize(tc.EdgeIP, 60*time.Second)
+					}
 					return nil, err
+				}
+				if tc.EdgeIP != "" {
+					edgeHealth.Reward(tc.EdgeIP)
 				}
 				return conn, nil
 			}

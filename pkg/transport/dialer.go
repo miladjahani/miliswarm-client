@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -22,7 +23,30 @@ type DialConfig struct {
 	FragMax     int
 	FragDelayMs int
 	MorphEnabled bool
+	DialMode     string // optional anti-DPI dialMode (e.g. Decoy222.auto.chatgpt.com, mili.auto.cf, dual)
 	DialTimeout  time.Duration
+}
+
+// ApplyDialMode normalizes anti-DPI TLS fragmentation and morphing parameters
+// whenever an explicit non-off DialMode is configured (from panel or app).
+func ApplyDialMode(cfg DialConfig) DialConfig {
+	dm := strings.TrimSpace(cfg.DialMode)
+	low := strings.ToLower(dm)
+	if dm == "" || low == "off" || low == "none" || low == "0" || low == "false" {
+		return cfg
+	}
+	cfg.FragEnabled = true
+	cfg.MorphEnabled = true
+	if cfg.FragMin <= 0 || cfg.FragMin > 25 {
+		cfg.FragMin = 12
+	}
+	if cfg.FragMax < cfg.FragMin || cfg.FragMax > 50 {
+		cfg.FragMax = 36
+	}
+	if cfg.FragDelayMs <= 0 || cfg.FragDelayMs > 25 {
+		cfg.FragDelayMs = 10
+	}
+	return cfg
 }
 
 type DialResult struct {
@@ -94,6 +118,7 @@ func DialUTLSH2(ctx context.Context, rawConn net.Conn, sni string) (*utls.UConn,
 }
 
 func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, error) {
+	cfg = ApplyDialMode(cfg)
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err

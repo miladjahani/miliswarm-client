@@ -25,6 +25,7 @@ type Config struct {
 	EdgeIPs    []string
 	SNI        string
 	RelayHints []string // fallback ProxyIPs for Cloudflare-proxied destinations
+	DialMode   string   // optional anti-DPI dialMode (e.g. Decoy222.auto.chatgpt.com, mili.auto.cf, dual)
 	Name       string
 }
 
@@ -122,6 +123,14 @@ func ParseMiliURI(raw string) (*Config, error) {
 		raceMs = rv
 	}
 
+	dialMode := strings.TrimSpace(q.Get("dialMode"))
+	if dialMode == "" {
+		dialMode = strings.TrimSpace(q.Get("dialmode"))
+	}
+	if dialMode == "" {
+		dialMode = strings.TrimSpace(q.Get("dm"))
+	}
+
 	name := strings.TrimSpace(u.Fragment)
 	if name == "" {
 		name = "MiLi-Swarm"
@@ -141,6 +150,7 @@ func ParseMiliURI(raw string) (*Config, error) {
 		EdgeIPs:    splitList(q.Get("edge")),
 		SNI:        strings.TrimSpace(q.Get("sni")),
 		RelayHints: splitList(relayRaw),
+		DialMode:   dialMode,
 		Name:       name,
 	}, nil
 }
@@ -185,6 +195,9 @@ func FormatMiliURI(cfg Config) string {
 	}
 	if cfg.RaceMs > 0 && cfg.RaceMs != 900 {
 		q.Set("race", strconv.Itoa(cfg.RaceMs))
+	}
+	if strings.TrimSpace(cfg.DialMode) != "" {
+		q.Set("dialMode", strings.TrimSpace(cfg.DialMode))
 	}
 
 	name := cfg.Name

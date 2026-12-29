@@ -121,6 +121,7 @@ type Conn struct {
 }
 
 func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, targetHost string, targetPort uint16, routeHint byte, proxyHint string, initData []byte) (*Conn, error) {
+	cfg = transport.ApplyDialMode(cfg)
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
@@ -232,8 +233,12 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 		return nil, err
 	}
 
-	// Verify 16-byte ServerAckTag on first binary message
-	_ = ws.SetReadDeadline(time.Now().Add(timeout))
+	// Verify 16-byte ServerAckTag on first binary message (fail fast at 5s so stalled carrier edges rotate immediately)
+	ackTimeout := timeout
+	if ackTimeout > 5*time.Second {
+		ackTimeout = 5 * time.Second
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(ackTimeout))
 	msgType, ackMsg, err := ws.ReadMessage()
 	_ = ws.SetReadDeadline(time.Time{})
 	if err != nil {

@@ -234,6 +234,7 @@ func main() {
 	proxyHints := flag.String("proxy-hints", "", "Comma-separated fallback ProxyIPs (host:port) for Cloudflare-hosted sites")
 	mode := flag.String("mode", "fast", "Transport mode: fast (WS 0-RTT), h2 (HTTP/2 Split-Stream), auto (WS->H2 fallback), or mux")
 	morph := flag.Bool("morph", false, "Enable Head-of-Flow Morphing decoy frames (SPEC 6.3)")
+	dialMode := flag.String("dial-mode", "", "Optional anti-DPI dialMode (e.g. Decoy222.auto.chatgpt.com, mili.auto.cf, dual)")
 	raceMs := flag.Int("race-ms", 900, "Speculative Racing hedge delay in ms across multiple edges (0=off)")
 	frag := flag.Bool("frag", true, "Enable TLS ClientHello fragmentation (default true)")
 	fragMin := flag.Int("frag-min", 20, "Minimum TLS fragment chunk size")
@@ -259,6 +260,7 @@ func main() {
 	cfgUUID := *uuidStr
 	cfgMode := *mode
 	cfgMorph := *morph
+	cfgDialMode := *dialMode
 	cfgRaceMs := *raceMs
 	cfgFrag := *frag
 	cfgFragMin := *fragMin
@@ -288,6 +290,9 @@ func main() {
 		}
 		if !explicit["morph"] {
 			cfgMorph = parsed.Morph
+		}
+		if !explicit["dial-mode"] && parsed.DialMode != "" {
+			cfgDialMode = parsed.DialMode
 		}
 		if !explicit["race-ms"] {
 			cfgRaceMs = parsed.RaceMs
@@ -337,6 +342,7 @@ func main() {
 			EdgeIPs:    edgeList,
 			SNI:        cfgSNI,
 			RelayHints: hints,
+			DialMode:   cfgDialMode,
 			Name:       profileName,
 		})
 		log.Printf("[miliswarm] share URI: %s", share)
@@ -350,6 +356,7 @@ func main() {
 			FragMin:     cfgFragMin,
 			FragMax:     cfgFragMax,
 			FragDelayMs: cfgFragDelay,
+			DialMode:    cfgDialMode,
 			DialTimeout: 10 * time.Second,
 		},
 		edgeList,
@@ -363,6 +370,7 @@ func main() {
 
 	var fpEdgeIdx uint64
 	var fpHintIdx uint64
+	edgeHealth := fastpath.NewEdgeTracker()
 	srv := &socks5.Server{
 		ListenAddr: *listen,
 		Verbose:    *verbose,
@@ -426,40 +434,57 @@ func main() {
 					FragMax:      cfgFragMax,
 					FragDelayMs:  cfgFragDelay,
 					MorphEnabled: cfgMorph,
+					DialMode:     cfgDialMode,
 					DialTimeout:  10 * time.Second,
 				}
 				if len(edgeList) > 0 {
-					c.EdgeIP = edgeList[(baseIdx+uint64(cand))%uint64(len(edgeList))]
+					c.EdgeIP = edgeHealth.Pick(edgeList, baseIdx, cand)
 				}
 				return c
 			}
 
 			dialSingle := func(dctx context.Context, cand int) (io.ReadWriteCloser, error) {
 				c := buildCfg(cand)
+				var conn io.ReadWriteCloser
+				var err error
 				switch cfgMode {
 				case "h2":
-					conn, err := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
-					if err != nil {
-						return nil, err
+					h2c, e := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					if e == nil {
+						conn = h2c
+					} else {
+						err = e
 					}
-					return conn, nil
 				case "auto":
-					conn, err := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
-					if err == nil {
-						return conn, nil
+					fc, e := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					if e == nil {
+						conn = fc
+					} else {
+						h2c, e2 := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						if e2 == nil {
+							conn = h2c
+						} else {
+							err = e2
+						}
 					}
-					h2Conn, h2Err := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
-					if h2Err != nil {
-						return nil, h2Err
-					}
-					return h2Conn, nil
 				default:
-					conn, err := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
-					if err != nil {
-						return nil, err
+					fc, e := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					if e == nil {
+						conn = fc
+					} else {
+						err = e
 					}
-					return conn, nil
 				}
+				if err != nil {
+					if c.EdgeIP != "" && dctx.Err() == nil {
+						edgeHealth.Penalize(c.EdgeIP, 60*time.Second)
+					}
+					return nil, err
+				}
+				if c.EdgeIP != "" {
+					edgeHealth.Reward(c.EdgeIP)
+				}
+				return conn, nil
 			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -470,8 +495,8 @@ func main() {
 		},
 	}
 
-	log.Printf("[miliswarm] Mixed SOCKS5+HTTP listening on %s -> %s (mode=%s, frag=%v, morph=%v, race=%dms, ai=%v, bypassIR=%v, edges=%d, relays=%d)",
-		*listen, cfgHost, cfgMode, cfgFrag, cfgMorph, cfgRaceMs, *aiRouting, *bypassIR, len(edgeList), len(hints))
+	log.Printf("[miliswarm] Mixed SOCKS5+HTTP listening on %s -> %s (mode=%s, dialMode=%q, frag=%v, morph=%v, race=%dms, ai=%v, bypassIR=%v, edges=%d, relays=%d)",
+		*listen, cfgHost, cfgMode, cfgDialMode, cfgFrag, cfgMorph, cfgRaceMs, *aiRouting, *bypassIR, len(edgeList), len(hints))
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("socks5 server error: %v", err)
 	}
