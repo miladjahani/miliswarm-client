@@ -134,7 +134,11 @@ func Start(miliURI, listenAddr, aiSocks string) error {
 				if len(cfg.EdgeIPs) > 0 {
 					tc.EdgeIP = cfg.EdgeIPs[(baseIdx+uint64(cand))%uint64(len(cfg.EdgeIPs))]
 				}
-				return fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+				conn, err := fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+				if err != nil {
+					return nil, err
+				}
+				return conn, nil
 			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)

@@ -293,6 +293,9 @@ func (c *Conn) unmaskIn(b []byte) {
 }
 
 func (c *Conn) Read(p []byte) (int, error) {
+	if c == nil || c.ws == nil {
+		return 0, io.ErrClosedPipe
+	}
 	c.rxMu.Lock()
 	defer c.rxMu.Unlock()
 
@@ -323,6 +326,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
+	if c == nil || c.ws == nil {
+		return 0, io.ErrClosedPipe
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -362,8 +368,15 @@ func (c *Conn) Write(p []byte) (int, error) {
 }
 
 func (c *Conn) Close() error {
+	if c == nil {
+		return nil
+	}
 	c.txMu.Lock()
 	c.closed = true
+	ws := c.ws
 	c.txMu.Unlock()
-	return c.ws.Close()
+	if ws == nil {
+		return nil
+	}
+	return ws.Close()
 }

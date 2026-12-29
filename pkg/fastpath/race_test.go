@@ -75,3 +75,36 @@ func TestIsIdempotentInit(t *testing.T) {
 		t.Fatal("plain HTTP POST must not be marked idempotent")
 	}
 }
+
+func TestDialWithRaceTypedNilLoserNoPanic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	dial := func(dctx context.Context, idx int) (io.ReadWriteCloser, error) {
+		if idx == 0 {
+			// Slow candidate that fails with a typed-nil (*Conn)(nil) after candidate 1 wins
+			<-dctx.Done()
+			var nilConn *Conn
+			return nilConn, dctx.Err()
+		}
+		// Fast winner
+		return &nopRWC{}, nil
+	}
+
+	c, winner, err := DialWithRace(ctx, 2, 20*time.Millisecond, true, dial)
+	if err != nil {
+		t.Fatalf("expected winner, got err=%v", err)
+	}
+	if winner != 1 || c == nil {
+		t.Fatalf("expected winner=1 with non-nil conn, got winner=%d conn=%v", winner, c)
+	}
+	// Allow background loser drain goroutine to run and verify no panic occurs
+	time.Sleep(50 * time.Millisecond)
+	_ = c.Close()
+}
+
+type nopRWC struct{}
+
+func (*nopRWC) Read(p []byte) (int, error)  { return 0, io.EOF }
+func (*nopRWC) Write(p []byte) (int, error) { return len(p), nil }
+func (*nopRWC) Close() error                { return nil }

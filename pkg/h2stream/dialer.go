@@ -293,6 +293,9 @@ func (c *Conn) Write(p []byte) (int, error) {
 }
 
 func (c *Conn) Close() error {
+	if c == nil {
+		return nil
+	}
 	c.txMu.Lock()
 	c.closed = true
 	c.txMu.Unlock()

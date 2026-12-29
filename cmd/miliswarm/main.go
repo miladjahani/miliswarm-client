@@ -11,6 +11,8 @@ import (
 
 	"io"
 	"net"
+	"os"
+	"runtime"
 	"strconv"
 	"github.com/miladjahani/miliswarm-client/pkg/fastpath"
 	"github.com/miladjahani/miliswarm-client/pkg/h2stream"
@@ -199,7 +201,29 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+// ensureDefaultDNS installs a reliable UDP/TCP DNS resolver on Android (and any
+// environment lacking /etc/resolv.conf) so CGO_ENABLED=0 pure-Go lookups never hit [::1]:53.
+func ensureDefaultDNS() {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if _, err := os.Stat("/etc/resolv.conf"); err == nil {
+		return
+	}
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 3 * time.Second}
+			if conn, err := d.DialContext(ctx, network, "1.1.1.1:53"); err == nil {
+				return conn, nil
+			}
+			return d.DialContext(ctx, network, "8.8.8.8:53")
+		},
+	}
+}
+
 func main() {
+	ensureDefaultDNS()
 	listen := flag.String("listen", "127.0.0.1:10808", "Local SOCKS5 listen address")
 	uriFlag := flag.String("uri", "", "MiLi-Swarm share URI (mili://<uuid>@<host>:443?...)")
 	printURI := flag.Bool("print-uri", false, "Print the resolved mili:// share link on startup")
@@ -373,7 +397,11 @@ func main() {
 			}
 
 			if cfgMode == "mux" {
-				return pool.OpenStream(targetHost, targetPort, routeHint, initData)
+				st, err := pool.OpenStream(targetHost, targetPort, routeHint, initData)
+				if err != nil {
+					return nil, err
+				}
+				return st, nil
 			}
 			// Pass up to 2 rotated ProxyIPs in proxyHint for fast Cloudflare-hosted failover
 			proxyHint := ""
@@ -410,15 +438,27 @@ func main() {
 				c := buildCfg(cand)
 				switch cfgMode {
 				case "h2":
-					return h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					conn, err := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					if err != nil {
+						return nil, err
+					}
+					return conn, nil
 				case "auto":
 					conn, err := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 					if err == nil {
 						return conn, nil
 					}
-					return h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					h2Conn, h2Err := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					if h2Err != nil {
+						return nil, h2Err
+					}
+					return h2Conn, nil
 				default:
-					return fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					conn, err := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					if err != nil {
+						return nil, err
+					}
+					return conn, nil
 				}
 			}
 

@@ -3,8 +3,24 @@ package fastpath
 import (
 	"context"
 	"io"
+	"reflect"
 	"time"
 )
+
+// isNonNilConn safely detects typed-nil interface values (e.g. (*Conn)(nil) wrapped in io.ReadWriteCloser)
+// so a failed dialer returning (nil, err) never triggers a nil-pointer dereference on Close().
+func isNonNilConn(c io.ReadWriteCloser) bool {
+	if c == nil {
+		return false
+	}
+	v := reflect.ValueOf(c)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return !v.IsNil()
+	default:
+		return true
+	}
+}
 
 // IsIdempotentInit reports whether initData is safe to speculatively replay on a second Edge IP
 // (empty payload or a TLS ClientHello record 0x16 0x03).
@@ -24,7 +40,10 @@ type RaceDialFn func(ctx context.Context, candidateIdx int) (io.ReadWriteCloser,
 func DialWithRace(parentCtx context.Context, count int, hedgeDelay time.Duration, allowRace bool, dialFn RaceDialFn) (io.ReadWriteCloser, int, error) {
 	if count <= 1 || !allowRace || hedgeDelay <= 0 {
 		c, err := dialFn(parentCtx, 0)
-		return c, 0, err
+		if err != nil || !isNonNilConn(c) {
+			return nil, 0, err
+		}
+		return c, 0, nil
 	}
 
 	type result struct {
@@ -39,6 +58,9 @@ func DialWithRace(parentCtx context.Context, count int, hedgeDelay time.Duration
 
 	go func() {
 		c, err := dialFn(ctx0, 0)
+		if err != nil || !isNonNilConn(c) {
+			c = nil
+		}
 		resCh <- result{idx: 0, conn: c, err: err}
 	}()
 
@@ -50,6 +72,9 @@ func DialWithRace(parentCtx context.Context, count int, hedgeDelay time.Duration
 		launchedSecond = true
 		go func() {
 			c, err := dialFn(ctx1, 1)
+			if err != nil || !isNonNilConn(c) {
+				c = nil
+			}
 			resCh <- result{idx: 1, conn: c, err: err}
 		}()
 	}
@@ -64,7 +89,7 @@ func DialWithRace(parentCtx context.Context, count int, hedgeDelay time.Duration
 		select {
 		case r := <-resCh:
 			pending--
-			if r.err == nil && r.conn != nil {
+			if r.err == nil && isNonNilConn(r.conn) {
 				// Winner! Cancel loser and drain its goroutine cleanly in background
 				if r.idx == 0 {
 					cancel1()
@@ -74,7 +99,7 @@ func DialWithRace(parentCtx context.Context, count int, hedgeDelay time.Duration
 				if pending > 0 {
 					go func() {
 						loser := <-resCh
-						if loser.conn != nil {
+						if loser.err == nil && isNonNilConn(loser.conn) {
 							_ = loser.conn.Close()
 						}
 					}()
