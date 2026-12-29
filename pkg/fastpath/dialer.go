@@ -182,36 +182,49 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 	headers.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	headers.Set("Sec-WebSocket-Protocol", base64.RawURLEncoding.EncodeToString(packet))
 
-	dialer := websocket.Dialer{
-		HandshakeTimeout: timeout,
-		ReadBufferSize:   65536,
-		WriteBufferSize:  65536,
-		NetDialTLSContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-			rawDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
-			rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
-			if err != nil {
-				return nil, err
-			}
-			if tc, ok := rawConn.(*net.TCPConn); ok {
-				_ = tc.SetWriteBuffer(65536)
-				_ = tc.SetReadBuffer(262144)
-				_ = tc.SetNoDelay(true)
-			}
-			var baseConn net.Conn = rawConn
-			if cfg.FragEnabled {
-				delay := time.Duration(cfg.FragDelayMs) * time.Millisecond
-				baseConn = transport.NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
-			}
-			uConn, err := transport.DialUTLSHTTP11(dialCtx, baseConn, sni)
-			if err != nil {
-				rawConn.Close()
-				return nil, err
-			}
-			return uConn, nil
-		},
+	dialAttempt := func(useFrag bool, attemptTimeout time.Duration) (*websocket.Conn, *http.Response, error) {
+		dialer := websocket.Dialer{
+			HandshakeTimeout: attemptTimeout,
+			ReadBufferSize:   65536,
+			WriteBufferSize:  65536,
+			NetDialTLSContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+				rawDialer := &net.Dialer{Timeout: attemptTimeout, KeepAlive: 30 * time.Second}
+				rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
+				if err != nil {
+					return nil, err
+				}
+				if tc, ok := rawConn.(*net.TCPConn); ok {
+					_ = tc.SetWriteBuffer(65536)
+					_ = tc.SetReadBuffer(262144)
+					_ = tc.SetNoDelay(true)
+				}
+				var baseConn net.Conn = rawConn
+				if useFrag {
+					delay := time.Duration(cfg.FragDelayMs) * time.Millisecond
+					baseConn = transport.NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
+				}
+				uConn, err := transport.DialUTLSHTTP11(dialCtx, baseConn, sni)
+				if err != nil {
+					rawConn.Close()
+					return nil, err
+				}
+				return uConn, nil
+			},
+		}
+		actx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		defer cancel()
+		return dialer.DialContext(actx, wsURL, headers)
 	}
 
-	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	firstTimeout := timeout
+	if cfg.FragEnabled && firstTimeout > 4500*time.Millisecond {
+		firstTimeout = 4500 * time.Millisecond
+	}
+	ws, resp, err := dialAttempt(cfg.FragEnabled, firstTimeout)
+	if err != nil && resp == nil && cfg.FragEnabled && ctx.Err() == nil {
+		// Carrier/CGNAT may drop fragmented ClientHello segments; retry once unfragmented.
+		ws, resp, err = dialAttempt(false, timeout)
+	}
 	if err != nil {
 		if resp != nil {
 			return nil, fmt.Errorf("fastpath ws dial failed (HTTP %d): %w", resp.StatusCode, err)

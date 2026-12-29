@@ -31,7 +31,7 @@ type DialResult struct {
 }
 
 func DialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.UConn, error) {
-	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
+	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_106_Shuffle)
 	if err != nil {
 		return nil, fmt.Errorf("utls spec error: %w", err)
 	}
@@ -70,7 +70,7 @@ func DialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.U
 // DialUTLSH2 performs a uTLS Chrome handshake while explicitly enforcing HTTP/2 ALPN ("h2")
 // for Mode B Full-Duplex HTTP/2 Streaming transport.
 func DialUTLSH2(ctx context.Context, rawConn net.Conn, sni string) (*utls.UConn, error) {
-	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
+	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_106_Shuffle)
 	if err != nil {
 		return nil, fmt.Errorf("utls spec error: %w", err)
 	}
