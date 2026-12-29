@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -164,11 +165,15 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 	if sni == "" {
 		sni = cfg.Host
 	}
+	portStr := "443"
+	if cfg.Port > 0 && cfg.Port <= 65535 {
+		portStr = strconv.Itoa(cfg.Port)
+	}
 	targetAddr := cfg.EdgeIP
 	if targetAddr == "" {
-		targetAddr = net.JoinHostPort(cfg.Host, "443")
+		targetAddr = net.JoinHostPort(cfg.Host, portStr)
 	} else if _, _, err := net.SplitHostPort(targetAddr); err != nil {
-		targetAddr = net.JoinHostPort(targetAddr, "443")
+		targetAddr = net.JoinHostPort(targetAddr, portStr)
 	}
 	timeout := cfg.DialTimeout
 	if timeout <= 0 {

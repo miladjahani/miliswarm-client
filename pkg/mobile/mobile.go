@@ -124,6 +124,7 @@ func Start(miliURI, listenAddr, aiSocks string) error {
 			dialSingle := func(dctx context.Context, cand int) (io.ReadWriteCloser, error) {
 				tc := transport.DialConfig{
 					Host:         cfg.Host,
+					Port:         cfg.Port,
 					SNI:          cfg.SNI,
 					FragEnabled:  cfg.Frag,
 					FragMin:      cfg.FragMin,

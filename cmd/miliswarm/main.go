@@ -228,6 +228,7 @@ func main() {
 	uriFlag := flag.String("uri", "", "MiLi-Swarm share URI (mili://<uuid>@<host>:443?...)")
 	printURI := flag.Bool("print-uri", false, "Print the resolved mili:// share link on startup")
 	host := flag.String("host", "", "Cloudflare Worker domain (required unless -uri is set)")
+	port := flag.Int("port", 443, "TLS port (443, 2053, 2083, 2087, 2096, 8443)")
 	sni := flag.String("sni", "", "Optional custom SNI (defaults to -host)")
 	edgeIP := flag.String("edge-ip", "", "Optional clean Edge IP or comma-separated IP:Port list")
 	uuidStr := flag.String("uuid", "550e8400-e29b-41d4-a716-446655440000", "MiLi-Swarm UUID")
@@ -256,6 +257,7 @@ func main() {
 	})
 
 	cfgHost := *host
+	cfgPort := *port
 	cfgSNI := *sni
 	cfgUUID := *uuidStr
 	cfgMode := *mode
@@ -278,6 +280,9 @@ func main() {
 		profileName = parsed.Name
 		if !explicit["host"] {
 			cfgHost = parsed.Host
+		}
+		if !explicit["port"] && parsed.Port > 0 {
+			cfgPort = parsed.Port
 		}
 		if !explicit["sni"] {
 			cfgSNI = parsed.SNI
@@ -331,7 +336,7 @@ func main() {
 		share := uri.FormatMiliURI(uri.Config{
 			UUID:       cfgUUID,
 			Host:       cfgHost,
-			Port:       443,
+			Port:       cfgPort,
 			Mode:       cfgMode,
 			Morph:      cfgMorph,
 			RaceMs:     cfgRaceMs,
@@ -351,6 +356,7 @@ func main() {
 	pool := NewCarrierPool(
 		transport.DialConfig{
 			Host:        cfgHost,
+			Port:        cfgPort,
 			SNI:         cfgSNI,
 			FragEnabled: cfgFrag,
 			FragMin:     cfgFragMin,
@@ -428,6 +434,7 @@ func main() {
 			buildCfg := func(cand int) transport.DialConfig {
 				c := transport.DialConfig{
 					Host:         cfgHost,
+					Port:         cfgPort,
 					SNI:          cfgSNI,
 					FragEnabled:  cfgFrag,
 					FragMin:      cfgFragMin,

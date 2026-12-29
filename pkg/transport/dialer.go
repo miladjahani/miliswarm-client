@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 type DialConfig struct {
 	Host        string // Worker domain (Host header + default SNI)
+	Port        int    // TLS port (defaults to 443; supports 2053, 2083, 2087, 2096, 8443)
 	SNI         string // Optional custom SNI (defaults to Host)
 	EdgeIP      string // Optional clean Edge IP:Port (defaults to Host:443)
 	FragEnabled bool
@@ -128,11 +130,15 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 	if sni == "" {
 		sni = cfg.Host
 	}
+	portStr := "443"
+	if cfg.Port > 0 && cfg.Port <= 65535 {
+		portStr = strconv.Itoa(cfg.Port)
+	}
 	targetAddr := cfg.EdgeIP
 	if targetAddr == "" {
-		targetAddr = net.JoinHostPort(cfg.Host, "443")
+		targetAddr = net.JoinHostPort(cfg.Host, portStr)
 	} else if _, _, err := net.SplitHostPort(targetAddr); err != nil {
-		targetAddr = net.JoinHostPort(targetAddr, "443")
+		targetAddr = net.JoinHostPort(targetAddr, portStr)
 	}
 
 	timeout := cfg.DialTimeout
