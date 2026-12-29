@@ -42,8 +42,7 @@ func getSharedTransport(cfg transport.DialConfig, targetAddr, sni string, timeou
 		PingTimeout:     10 * time.Second,
 		DialTLSContext: func(dialCtx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
 			t0 := time.Now()
-			rawDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
-			rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
+			rawConn, err := transport.DialTCPPreferIPv4(dialCtx, timeout, targetAddr)
 			if err != nil {
 				log.Printf("[h2] tcp dial %s failed after %dms: %v", targetAddr, time.Since(t0).Milliseconds(), err)
 				return nil, err

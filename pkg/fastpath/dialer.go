@@ -194,8 +194,7 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 			ReadBufferSize:   65536,
 			WriteBufferSize:  65536,
 			NetDialTLSContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-				rawDialer := &net.Dialer{Timeout: attemptTimeout, KeepAlive: 30 * time.Second}
-				rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
+				rawConn, err := transport.DialTCPPreferIPv4(dialCtx, attemptTimeout, targetAddr)
 				if err != nil {
 					return nil, err
 				}

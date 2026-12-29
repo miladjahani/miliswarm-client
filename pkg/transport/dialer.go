@@ -39,16 +39,37 @@ func ApplyDialMode(cfg DialConfig) DialConfig {
 	}
 	cfg.FragEnabled = true
 	cfg.MorphEnabled = true
-	if cfg.FragMin <= 0 || cfg.FragMin > 25 {
-		cfg.FragMin = 12
+	if cfg.FragMin <= 0 {
+		cfg.FragMin = 20
 	}
-	if cfg.FragMax < cfg.FragMin || cfg.FragMax > 50 {
-		cfg.FragMax = 36
+	if cfg.FragMax < cfg.FragMin {
+		cfg.FragMax = 60
 	}
-	if cfg.FragDelayMs <= 0 || cfg.FragDelayMs > 25 {
+	if cfg.FragDelayMs <= 0 {
 		cfg.FragDelayMs = 10
 	}
 	return cfg
+}
+
+// DialTCPPreferIPv4 prefers IPv4 ("tcp4") for dual-stack hostnames so mobile
+// carriers using 464XLAT/IPv6 (e.g. MCI) match clean IPv4 desktop behavior,
+// falling back to dual-stack "tcp" if IPv4 fails or for IPv6 literals.
+func DialTCPPreferIPv4(ctx context.Context, timeout time.Duration, addr string) (net.Conn, error) {
+	rawDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	host, _, err := net.SplitHostPort(addr)
+	if err == nil {
+		if ip := net.ParseIP(host); ip != nil {
+			if ip.To4() != nil {
+				return rawDialer.DialContext(ctx, "tcp4", addr)
+			}
+			return rawDialer.DialContext(ctx, "tcp6", addr)
+		}
+	}
+	conn, err := rawDialer.DialContext(ctx, "tcp4", addr)
+	if err == nil || ctx.Err() != nil {
+		return conn, err
+	}
+	return rawDialer.DialContext(ctx, "tcp", addr)
 }
 
 type DialResult struct {
@@ -161,8 +182,7 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 		ReadBufferSize:   65536,
 		WriteBufferSize:  16384,
 		NetDialTLSContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-			rawDialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
-			rawConn, err := rawDialer.DialContext(dialCtx, "tcp", targetAddr)
+			rawConn, err := DialTCPPreferIPv4(dialCtx, timeout, targetAddr)
 			if err != nil {
 				return nil, err
 			}
