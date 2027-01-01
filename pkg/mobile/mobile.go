@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/miladjahani/miliswarm-client/pkg/fastpath"
+	"github.com/miladjahani/miliswarm-client/pkg/h2stream"
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
 	"github.com/miladjahani/miliswarm-client/pkg/router"
 	"github.com/miladjahani/miliswarm-client/pkg/socks5"
@@ -126,6 +127,10 @@ func Start(miliURI, listenAddr, aiSocks string) error {
 					Host:         cfg.Host,
 					Port:         cfg.Port,
 					SNI:          cfg.SNI,
+					Path:         cfg.Path,
+					Security:     cfg.Security,
+					ALPN:         cfg.ALPN,
+					XPadding:     cfg.XPadding,
 					FragEnabled:  cfg.Frag,
 					FragMin:      cfg.FragMin,
 					FragMax:      cfg.FragMax,
@@ -137,7 +142,25 @@ func Start(miliURI, listenAddr, aiSocks string) error {
 				if len(cfg.EdgeIPs) > 0 {
 					tc.EdgeIP = edgeHealth.Pick(cfg.EdgeIPs, baseIdx, cand)
 				}
-				conn, err := fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+
+				var conn io.ReadWriteCloser
+				var err error
+				if tc.IsPlainHTTP() {
+					conn, err = fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+				} else {
+					switch cfg.Mode {
+					case "xhttp", "h2":
+						conn, err = h2stream.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					case "fast":
+						conn, err = fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+					default: // "auto": XHTTP H2 stream-one primary, WS 0-RTT fallback
+						conn, err = h2stream.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						if err != nil && dctx.Err() == nil {
+							conn, err = fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						}
+					}
+				}
+
 				if err != nil {
 					if tc.EdgeIP != "" && dctx.Err() == nil {
 						edgeHealth.Penalize(tc.EdgeIP, 60*time.Second)

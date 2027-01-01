@@ -233,13 +233,17 @@ func main() {
 	edgeIP := flag.String("edge-ip", "", "Optional clean Edge IP or comma-separated IP:Port list")
 	uuidStr := flag.String("uuid", "550e8400-e29b-41d4-a716-446655440000", "MiLi-Swarm UUID")
 	proxyHints := flag.String("proxy-hints", "", "Comma-separated fallback ProxyIPs (host:port) for Cloudflare-hosted sites")
-	mode := flag.String("mode", "fast", "Transport mode: fast (WS 0-RTT), h2 (HTTP/2 Split-Stream), auto (WS->H2 fallback), or mux")
+	mode := flag.String("mode", "auto", "Transport mode: auto (XHTTP H2->WS fallback), xhttp/h2 (HTTP/2 stream-one), fast (WS 0-RTT), or mux")
+	pathFlag := flag.String("path", "", "Optional XHTTP/WS request path (e.g. /xhttp/sync)")
+	securityFlag := flag.String("security", "", "TLS security mode: tls (default) or none (non-TLS zero-SNI)")
+	xpadFlag := flag.String("xpad", "100-1000", "X-Padding random header length range (e.g. 100-1000 or off)")
+	alpnFlag := flag.String("alpn", "", "Optional ALPN override")
 	morph := flag.Bool("morph", false, "Enable Head-of-Flow Morphing decoy frames (SPEC 6.3)")
 	dialMode := flag.String("dial-mode", "", "Optional anti-DPI dialMode (e.g. Decoy222.auto.chatgpt.com, mili.auto.cf, dual)")
 	raceMs := flag.Int("race-ms", 900, "Speculative Racing hedge delay in ms across multiple edges (0=off)")
 	frag := flag.Bool("frag", true, "Enable TLS ClientHello fragmentation (default true)")
-	fragMin := flag.Int("frag-min", 20, "Minimum TLS fragment chunk size")
-	fragMax := flag.Int("frag-max", 60, "Maximum TLS fragment chunk size")
+	fragMin := flag.Int("frag-min", 10, "Minimum TLS fragment chunk size")
+	fragMax := flag.Int("frag-max", 20, "Maximum TLS fragment chunk size")
 	fragDelay := flag.Int("frag-delay", 10, "Max fragment jitter delay (ms)")
 	maxCarriers := flag.Int("carriers", 6, "Maximum parallel Worker carriers in swarm pool")
 	perCarrier := flag.Int("per-carrier", 4, "Maximum concurrent streams per Worker carrier")
@@ -261,6 +265,10 @@ func main() {
 	cfgSNI := *sni
 	cfgUUID := *uuidStr
 	cfgMode := *mode
+	cfgPath := *pathFlag
+	cfgSecurity := *securityFlag
+	cfgXPad := *xpadFlag
+	cfgALPN := *alpnFlag
 	cfgMorph := *morph
 	cfgDialMode := *dialMode
 	cfgRaceMs := *raceMs
@@ -292,6 +300,18 @@ func main() {
 		}
 		if !explicit["mode"] {
 			cfgMode = parsed.Mode
+		}
+		if !explicit["path"] && parsed.Path != "" {
+			cfgPath = parsed.Path
+		}
+		if !explicit["security"] && parsed.Security != "" {
+			cfgSecurity = parsed.Security
+		}
+		if !explicit["xpad"] && parsed.XPadding != "" {
+			cfgXPad = parsed.XPadding
+		}
+		if !explicit["alpn"] && parsed.ALPN != "" {
+			cfgALPN = parsed.ALPN
 		}
 		if !explicit["morph"] {
 			cfgMorph = parsed.Morph
@@ -338,6 +358,10 @@ func main() {
 			Host:       cfgHost,
 			Port:       cfgPort,
 			Mode:       cfgMode,
+			Path:       cfgPath,
+			Security:   cfgSecurity,
+			ALPN:       cfgALPN,
+			XPadding:   cfgXPad,
 			Morph:      cfgMorph,
 			RaceMs:     cfgRaceMs,
 			Frag:       cfgFrag,
@@ -436,6 +460,10 @@ func main() {
 					Host:         cfgHost,
 					Port:         cfgPort,
 					SNI:          cfgSNI,
+					Path:         cfgPath,
+					Security:     cfgSecurity,
+					ALPN:         cfgALPN,
+					XPadding:     cfgXPad,
 					FragEnabled:  cfgFrag,
 					FragMin:      cfgFragMin,
 					FragMax:      cfgFragMax,
@@ -454,32 +482,43 @@ func main() {
 				c := buildCfg(cand)
 				var conn io.ReadWriteCloser
 				var err error
-				switch cfgMode {
-				case "h2":
-					h2c, e := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
-					if e == nil {
-						conn = h2c
-					} else {
-						err = e
-					}
-				case "auto":
+				if c.IsPlainHTTP() {
 					fc, e := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 					if e == nil {
 						conn = fc
 					} else {
-						h2c, e2 := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
-						if e2 == nil {
+						err = e
+					}
+				} else {
+					switch cfgMode {
+					case "xhttp", "h2":
+						h2c, e := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						if e == nil {
 							conn = h2c
 						} else {
-							err = e2
+							err = e
 						}
-					}
-				default:
-					fc, e := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
-					if e == nil {
-						conn = fc
-					} else {
-						err = e
+					case "fast":
+						fc, e := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						if e == nil {
+							conn = fc
+						} else {
+							err = e
+						}
+					default: // "auto": XHTTP H2 stream-one primary -> WS 0-RTT fallback
+						h2c, e := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						if e == nil {
+							conn = h2c
+						} else if dctx.Err() == nil {
+							fc, e2 := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+							if e2 == nil {
+								conn = fc
+							} else {
+								err = e2
+							}
+						} else {
+							err = e
+						}
 					}
 				}
 				if err != nil {

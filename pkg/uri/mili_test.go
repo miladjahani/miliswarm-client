@@ -31,3 +31,33 @@ func TestParseAndFormatDialMode(t *testing.T) {
 		t.Fatalf("expected DialMode=mili.auto.cf from dm=, got %q", cfg3.DialMode)
 	}
 }
+
+func TestParseAndFormatXHTTPAndNonTLS(t *testing.T) {
+	raw := "mili://550e8400-e29b-41d4-a716-446655440000@example.workers.dev:443?mode=xhttp&path=%2Fxhttp%2F550e8400&xpad=100-1000&frag=1&fmin=10&fmax=20&edge=104.18.0.6#XHTTPTest"
+	cfg, err := ParseMiliURI(raw)
+	if err != nil {
+		t.Fatalf("ParseMiliURI xhttp failed: %v", err)
+	}
+	if cfg.Mode != "xhttp" || cfg.Path != "/xhttp/550e8400" || cfg.XPadding != "100-1000" || cfg.FragMin != 10 || cfg.FragMax != 20 {
+		t.Fatalf("unexpected xhttp config: %+v", cfg)
+	}
+	if cfg.Security != "tls" {
+		t.Fatalf("expected tls security, got %q", cfg.Security)
+	}
+	rt, err := ParseMiliURI(FormatMiliURI(*cfg))
+	if err != nil {
+		t.Fatalf("round-trip xhttp parse failed: %v", err)
+	}
+	if rt.Mode != "xhttp" || rt.Path != "/xhttp/550e8400" || rt.XPadding != "100-1000" {
+		t.Fatalf("round-trip xhttp mismatch: %+v", rt)
+	}
+
+	rawPlain := "mili://550e8400-e29b-41d4-a716-446655440000@example.workers.dev:80?edge=104.18.0.6#Plain80"
+	cfgPlain, err := ParseMiliURI(rawPlain)
+	if err != nil {
+		t.Fatalf("ParseMiliURI plain failed: %v", err)
+	}
+	if cfgPlain.Security != "none" || cfgPlain.Mode != "auto" {
+		t.Fatalf("expected security=none & mode=auto on port 80, got %+v", cfgPlain)
+	}
+}

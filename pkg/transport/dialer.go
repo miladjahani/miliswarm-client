@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"strconv"
@@ -16,17 +17,81 @@ import (
 )
 
 type DialConfig struct {
-	Host        string // Worker domain (Host header + default SNI)
-	Port        int    // TLS port (defaults to 443; supports 2053, 2083, 2087, 2096, 8443)
-	SNI         string // Optional custom SNI (defaults to Host)
-	EdgeIP      string // Optional clean Edge IP:Port (defaults to Host:443)
-	FragEnabled bool
-	FragMin     int
-	FragMax     int
-	FragDelayMs int
+	Host         string // Worker domain (Host header + default SNI)
+	Port         int    // TLS port (443, 2053, 2083, 2087, 2096, 8443) or non-TLS (80, 2086, 2095, 8080, 8880)
+	SNI          string // Optional custom SNI (defaults to Host)
+	EdgeIP       string // Optional clean Edge IP:Port (defaults to Host:Port)
+	Path         string // Optional HTTP path (e.g. /xhttp/<prefix>)
+	Security     string // "tls" (default) or "none" (zero-SNI non-TLS WS)
+	ALPN         string // Optional ALPN override (e.g. "h2", "http/1.1")
+	XPadding     string // Optional X-Padding byte range (e.g. "100-1000")
+	FragEnabled  bool
+	FragMin      int
+	FragMax      int
+	FragDelayMs  int
 	MorphEnabled bool
 	DialMode     string // optional anti-DPI dialMode (e.g. Decoy222.auto.chatgpt.com, mili.auto.cf, dual)
 	DialTimeout  time.Duration
+}
+
+// IsNonTLSPort returns true for standard Cloudflare HTTP-only ports.
+func IsNonTLSPort(port int) bool {
+	switch port {
+	case 80, 8080, 8880, 2052, 2082, 2086, 2095:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsPlainHTTP returns true when the config targets a non-TLS transport.
+func (c DialConfig) IsPlainHTTP() bool {
+	sec := strings.ToLower(strings.TrimSpace(c.Security))
+	if sec == "none" || sec == "plain" || sec == "http" {
+		return true
+	}
+	if sec == "tls" {
+		return false
+	}
+	return IsNonTLSPort(c.Port)
+}
+
+// RandomPaddingToken generates a random ASCII padding string matching MiLi-Panel XHTTP X-Padding.
+func RandomPaddingToken(spec string) string {
+	minLen, maxLen := 100, 1000
+	s := strings.TrimSpace(spec)
+	if s != "" {
+		if parts := strings.Split(s, "-"); len(parts) == 2 {
+			if a, err := strconv.Atoi(strings.TrimSpace(parts[0])); err == nil && a > 0 {
+				minLen = a
+			}
+			if b, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil && b >= minLen {
+				maxLen = b
+			}
+		} else if a, err := strconv.Atoi(s); err == nil && a > 0 {
+			minLen, maxLen = a, a
+		}
+	}
+	if maxLen > 2048 {
+		maxLen = 2048
+	}
+	if minLen > maxLen {
+		minLen = maxLen
+	}
+	n := minLen
+	if maxLen > minLen {
+		if r, err := rand.Int(rand.Reader, big.NewInt(int64(maxLen-minLen+1))); err == nil {
+			n = minLen + int(r.Int64())
+		}
+	}
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	buf := make([]byte, n)
+	raw := make([]byte, n)
+	_, _ = rand.Read(raw)
+	for i := range buf {
+		buf[i] = alphabet[int(raw[i])%len(alphabet)]
+	}
+	return string(buf)
 }
 
 // ApplyDialMode normalizes anti-DPI TLS fragmentation and morphing parameters
@@ -40,10 +105,10 @@ func ApplyDialMode(cfg DialConfig) DialConfig {
 	cfg.FragEnabled = true
 	cfg.MorphEnabled = true
 	if cfg.FragMin <= 0 {
-		cfg.FragMin = 20
+		cfg.FragMin = 10
 	}
 	if cfg.FragMax < cfg.FragMin {
-		cfg.FragMax = 60
+		cfg.FragMax = 20
 	}
 	if cfg.FragDelayMs <= 0 {
 		cfg.FragDelayMs = 10
@@ -83,7 +148,6 @@ func DialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.U
 		return nil, fmt.Errorf("utls spec error: %w", err)
 	}
 	// Force ALPN to http/1.1 so Cloudflare does not negotiate h2 for WebSocket Upgrade.
-	// HelloChrome_Auto otherwise ignores utls.Config.NextProtos and advertises ["h2", "http/1.1"].
 	foundALPN := false
 	for _, ext := range spec.Extensions {
 		if alpn, ok := ext.(*utls.ALPNExtension); ok {
@@ -113,18 +177,24 @@ func DialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.U
 	return uConn, nil
 }
 
-
 // DialUTLSH2 performs a uTLS Chrome handshake while explicitly enforcing HTTP/2 ALPN ("h2")
-// for Mode B Full-Duplex HTTP/2 Streaming transport.
+// for XHTTP / Mode B Full-Duplex HTTP/2 Streaming transport.
 func DialUTLSH2(ctx context.Context, rawConn net.Conn, sni string) (*utls.UConn, error) {
 	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_106_Shuffle)
 	if err != nil {
 		return nil, fmt.Errorf("utls spec error: %w", err)
 	}
+	foundALPN := false
 	for _, ext := range spec.Extensions {
 		if alpn, ok := ext.(*utls.ALPNExtension); ok {
 			alpn.AlpnProtocols = []string{"h2"}
+			foundALPN = true
 		}
+	}
+	if !foundALPN {
+		spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{
+			AlpnProtocols: []string{"h2"},
+		})
 	}
 	uConn := utls.UClient(rawConn, &utls.Config{
 		ServerName:         sni,
@@ -168,7 +238,14 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 	}
 
 	path, cookie := proto.BuildStegoRequestMeta(nonce)
-	wsURL := fmt.Sprintf("wss://%s%s", cfg.Host, path)
+	if strings.TrimSpace(cfg.Path) != "" {
+		path = cfg.Path
+	}
+	scheme := "wss"
+	if cfg.IsPlainHTTP() {
+		scheme = "ws"
+	}
+	wsURL := fmt.Sprintf("%s://%s%s", scheme, cfg.Host, path)
 
 	headers := http.Header{}
 	headers.Set("Host", cfg.Host)
@@ -180,14 +257,26 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 	dialer := websocket.Dialer{
 		HandshakeTimeout: timeout,
 		ReadBufferSize:   65536,
-		WriteBufferSize:  16384,
+		WriteBufferSize:  65536,
+		NetDialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+			rawConn, err := DialTCPPreferIPv4(dialCtx, timeout, targetAddr)
+			if err != nil {
+				return nil, err
+			}
+			if tc, ok := rawConn.(*net.TCPConn); ok {
+				_ = tc.SetWriteBuffer(65536)
+				_ = tc.SetReadBuffer(262144)
+				_ = tc.SetNoDelay(true)
+			}
+			return rawConn, nil
+		},
 		NetDialTLSContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
 			rawConn, err := DialTCPPreferIPv4(dialCtx, timeout, targetAddr)
 			if err != nil {
 				return nil, err
 			}
 			if tc, ok := rawConn.(*net.TCPConn); ok {
-				_ = tc.SetWriteBuffer(32768)
+				_ = tc.SetWriteBuffer(65536)
 				_ = tc.SetReadBuffer(262144)
 				_ = tc.SetNoDelay(true)
 			}
@@ -196,7 +285,6 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 				delay := time.Duration(cfg.FragDelayMs) * time.Millisecond
 				baseConn = NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
 			}
-
 			uConn, err := DialUTLSHTTP11(dialCtx, baseConn, sni)
 			if err != nil {
 				rawConn.Close()
@@ -209,9 +297,10 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		if resp != nil {
-			return nil, fmt.Errorf("ws dial failed (HTTP %d): %w", resp.StatusCode, err)
+			return nil, fmt.Errorf("websocket carrier dial failed (HTTP %d): %w", resp.StatusCode, err)
 		}
 		return nil, err
 	}
+
 	return &DialResult{WS: ws, Nonce16: nonce}, nil
 }

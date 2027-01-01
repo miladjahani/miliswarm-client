@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/miladjahani/miliswarm-client/pkg/proto"
+	"github.com/miladjahani/miliswarm-client/pkg/transport"
 )
 
 // Config represents a parsed mili:// share link for MiLi-Swarm.
@@ -15,12 +16,16 @@ type Config struct {
 	UUID       string
 	Host       string
 	Port       int
-	Mode       string // "fast" (default), "h2", "auto", or "mux"
+	Mode       string // "auto" (default: XHTTP H2 -> WS 0-RTT), "xhttp", "h2", "fast", or "mux"
+	Path       string // optional XHTTP/WS path (e.g. /xhttp/<prefix>)
+	Security   string // "tls" (default) or "none" (zero-SNI non-TLS WS)
+	ALPN       string // optional ALPN hint
+	XPadding   string // optional X-Padding byte range (e.g. "100-1000")
 	Morph      bool   // Head-of-Flow Morphing
 	RaceMs     int    // Speculative Racing hedge delay in ms (default 900)
 	Frag       bool   // default true
-	FragMin    int    // default 20
-	FragMax    int    // default 60
+	FragMin    int    // default 10 (matches MiLi-Panel XHTTP)
+	FragMax    int    // default 20 (matches MiLi-Panel XHTTP)
 	FragDelay  int    // default 10 (ms)
 	EdgeIPs    []string
 	SNI        string
@@ -39,7 +44,7 @@ func splitList(raw string) []string {
 	return out
 }
 
-// ParseMiliURI parses a mili://<uuid>@<host>[:port]?mode=fast&frag=1...#<name> URI.
+// ParseMiliURI parses a mili://<uuid>@<host>[:port]?mode=auto&path=/xhttp/...&frag=1...#<name> URI.
 func ParseMiliURI(raw string) (*Config, error) {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasPrefix(trimmed, "mili://") {
@@ -79,11 +84,32 @@ func ParseMiliURI(raw string) (*Config, error) {
 	q := u.Query()
 	mode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
 	if mode == "" {
-		mode = "fast"
+		mode = "auto"
 	}
-	if mode != "fast" && mode != "mux" && mode != "h2" && mode != "auto" {
-		return nil, fmt.Errorf("unsupported mode %q (expected fast, h2, auto, or mux)", mode)
+	if mode != "fast" && mode != "mux" && mode != "h2" && mode != "xhttp" && mode != "auto" {
+		return nil, fmt.Errorf("unsupported mode %q (expected auto, xhttp, h2, fast, or mux)", mode)
 	}
+
+	security := strings.ToLower(strings.TrimSpace(q.Get("security")))
+	if security == "" {
+		if transport.IsNonTLSPort(port) {
+			security = "none"
+		} else {
+			security = "tls"
+		}
+	}
+
+	path := strings.TrimSpace(q.Get("path"))
+	if path == "" && u.Path != "" && u.Path != "/" {
+		path = u.Path
+	}
+
+	xpad := strings.TrimSpace(q.Get("xpad"))
+	if xpad == "" {
+		xpad = strings.TrimSpace(q.Get("xPaddingBytes"))
+	}
+
+	alpn := strings.TrimSpace(q.Get("alpn"))
 
 	frag := true
 	if fv := strings.TrimSpace(q.Get("frag")); fv != "" {
@@ -91,13 +117,15 @@ func ParseMiliURI(raw string) (*Config, error) {
 		frag = low == "1" || low == "true" || low == "yes" || low == "on"
 	}
 
-	fmin := 20
+	fmin := 10
 	if v, err := strconv.Atoi(q.Get("fmin")); err == nil && v > 0 {
 		fmin = v
 	}
-	fmax := 60
+	fmax := 20
 	if v, err := strconv.Atoi(q.Get("fmax")); err == nil && v >= fmin {
 		fmax = v
+	} else if fmax < fmin {
+		fmax = fmin
 	}
 	fdelay := 10
 	if v, err := strconv.Atoi(q.Get("fdelay")); err == nil && v >= 0 {
@@ -141,6 +169,10 @@ func ParseMiliURI(raw string) (*Config, error) {
 		Host:       host,
 		Port:       port,
 		Mode:       mode,
+		Path:       path,
+		Security:   security,
+		ALPN:       alpn,
+		XPadding:   xpad,
 		Morph:      morph,
 		RaceMs:     raceMs,
 		Frag:       frag,
@@ -163,10 +195,22 @@ func FormatMiliURI(cfg Config) string {
 	}
 	mode := cfg.Mode
 	if mode == "" {
-		mode = "fast"
+		mode = "auto"
 	}
 	q := url.Values{}
 	q.Set("mode", mode)
+	if strings.TrimSpace(cfg.Path) != "" {
+		q.Set("path", strings.TrimSpace(cfg.Path))
+	}
+	if strings.ToLower(strings.TrimSpace(cfg.Security)) == "none" {
+		q.Set("security", "none")
+	}
+	if strings.TrimSpace(cfg.ALPN) != "" {
+		q.Set("alpn", strings.TrimSpace(cfg.ALPN))
+	}
+	if strings.TrimSpace(cfg.XPadding) != "" {
+		q.Set("xpad", strings.TrimSpace(cfg.XPadding))
+	}
 	if cfg.Frag {
 		q.Set("frag", "1")
 		if cfg.FragMin > 0 {

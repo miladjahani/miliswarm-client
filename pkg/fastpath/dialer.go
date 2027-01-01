@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -181,7 +182,17 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 	}
 
 	path, _ := proto.BuildStegoRequestMeta(nonce)
-	wsURL := fmt.Sprintf("wss://%s%s", cfg.Host, path)
+	if strings.TrimSpace(cfg.Path) != "" {
+		path = strings.TrimSpace(cfg.Path)
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+	}
+	scheme := "wss"
+	if cfg.IsPlainHTTP() {
+		scheme = "ws"
+	}
+	wsURL := fmt.Sprintf("%s://%s%s", scheme, cfg.Host, path)
 
 	headers := http.Header{}
 	headers.Set("Host", cfg.Host)
@@ -193,6 +204,18 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 			HandshakeTimeout: attemptTimeout,
 			ReadBufferSize:   65536,
 			WriteBufferSize:  65536,
+			NetDialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+				rawConn, err := transport.DialTCPPreferIPv4(dialCtx, attemptTimeout, targetAddr)
+				if err != nil {
+					return nil, err
+				}
+				if tc, ok := rawConn.(*net.TCPConn); ok {
+					_ = tc.SetWriteBuffer(65536)
+					_ = tc.SetReadBuffer(262144)
+					_ = tc.SetNoDelay(true)
+				}
+				return rawConn, nil
+			},
 			NetDialTLSContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
 				rawConn, err := transport.DialTCPPreferIPv4(dialCtx, attemptTimeout, targetAddr)
 				if err != nil {
@@ -221,12 +244,13 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 		return dialer.DialContext(actx, wsURL, headers)
 	}
 
+	useFragInit := cfg.FragEnabled && !cfg.IsPlainHTTP()
 	firstTimeout := timeout
-	if cfg.FragEnabled && firstTimeout > 4500*time.Millisecond {
+	if useFragInit && firstTimeout > 4500*time.Millisecond {
 		firstTimeout = 4500 * time.Millisecond
 	}
-	ws, resp, err := dialAttempt(cfg.FragEnabled, firstTimeout)
-	if err != nil && resp == nil && cfg.FragEnabled && ctx.Err() == nil {
+	ws, resp, err := dialAttempt(useFragInit, firstTimeout)
+	if err != nil && resp == nil && useFragInit && ctx.Err() == nil {
 		// Carrier/CGNAT may drop fragmented ClientHello segments; retry once unfragmented.
 		ws, resp, err = dialAttempt(false, timeout)
 	}
