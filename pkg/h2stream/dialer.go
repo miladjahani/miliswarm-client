@@ -311,10 +311,16 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 	actx, cancel := context.WithTimeout(ctx, firstTimeout)
 	conn, statusCode, err := dialWithRoundTripper(actx, h2tr, cfg, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 	cancel()
+	if err != nil && statusCode == 0 {
+		h2tr.CloseIdleConnections()
+	}
 	if err != nil && statusCode == 0 && cfg.FragEnabled && ctx.Err() == nil {
 		// Carrier/CGNAT may drop fragmented TLS ClientHello; retry once unfragmented.
 		h2trNoFrag := getSharedTransport(cfg, targetAddr, sni, timeout, false)
-		conn, _, err = dialWithRoundTripper(ctx, h2trNoFrag, cfg, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+		conn, statusCode, err = dialWithRoundTripper(ctx, h2trNoFrag, cfg, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+		if err != nil && statusCode == 0 {
+			h2trNoFrag.CloseIdleConnections()
+		}
 	}
 	return conn, err
 }

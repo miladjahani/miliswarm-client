@@ -53,7 +53,9 @@ func DialWithRace(parentCtx context.Context, count int, hedgeDelay time.Duration
 	}
 
 	ctx0, cancel0 := context.WithCancel(parentCtx)
+	defer cancel0()
 	ctx1, cancel1 := context.WithCancel(parentCtx)
+	defer cancel1()
 	resCh := make(chan result, 2)
 
 	go func() {

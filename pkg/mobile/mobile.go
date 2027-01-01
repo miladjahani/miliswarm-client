@@ -154,7 +154,9 @@ func Start(miliURI, listenAddr, aiSocks string) error {
 					case "fast":
 						conn, err = fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 					default: // "auto": XHTTP H2 stream-one primary, WS 0-RTT fallback
-						conn, err = h2stream.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						h2Ctx, h2Cancel := context.WithTimeout(dctx, 6*time.Second)
+						conn, err = h2stream.Dial(h2Ctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						h2Cancel()
 						if err != nil && dctx.Err() == nil {
 							conn, err = fastpath.Dial(dctx, tc, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
 						}

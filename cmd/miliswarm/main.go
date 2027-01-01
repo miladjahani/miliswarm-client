@@ -506,7 +506,9 @@ func main() {
 							err = e
 						}
 					default: // "auto": XHTTP H2 stream-one primary -> WS 0-RTT fallback
-						h2c, e := h2stream.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						h2Ctx, h2Cancel := context.WithTimeout(dctx, 6*time.Second)
+						h2c, e := h2stream.Dial(h2Ctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						h2Cancel()
 						if e == nil {
 							conn = h2c
 						} else if dctx.Err() == nil {
