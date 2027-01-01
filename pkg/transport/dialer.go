@@ -105,10 +105,10 @@ func ApplyDialMode(cfg DialConfig) DialConfig {
 	cfg.FragEnabled = true
 	cfg.MorphEnabled = true
 	if cfg.FragMin <= 0 {
-		cfg.FragMin = 10
+		cfg.FragMin = 20
 	}
 	if cfg.FragMax < cfg.FragMin {
-		cfg.FragMax = 20
+		cfg.FragMax = 60
 	}
 	if cfg.FragDelayMs <= 0 {
 		cfg.FragDelayMs = 10
@@ -130,10 +130,6 @@ func DialTCPPreferIPv4(ctx context.Context, timeout time.Duration, addr string) 
 			return rawDialer.DialContext(ctx, "tcp6", addr)
 		}
 	}
-	conn, err := rawDialer.DialContext(ctx, "tcp4", addr)
-	if err == nil || ctx.Err() != nil {
-		return conn, err
-	}
 	return rawDialer.DialContext(ctx, "tcp", addr)
 }
 
@@ -143,29 +139,51 @@ type DialResult struct {
 }
 
 func DialUTLSHTTP11(ctx context.Context, baseConn net.Conn, sni string) (*utls.UConn, error) {
+	return DialUTLSHTTP11WithALPN(ctx, baseConn, sni, "http/1.1")
+}
+
+// DialUTLSHTTP11WithALPN performs a uTLS Chrome handshake for WebSocket Upgrade.
+// When alpnOverride is "none" or "off", the ALPN extension is omitted completely
+// (Cloudflare defaults to HTTP/1.1, useful on carriers that fingerprint ALPN).
+// Otherwise ALPN is locked to ["http/1.1"] so Cloudflare never negotiates h2 on WS.
+func DialUTLSHTTP11WithALPN(ctx context.Context, baseConn net.Conn, sni, alpnOverride string) (*utls.UConn, error) {
 	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_106_Shuffle)
 	if err != nil {
 		return nil, fmt.Errorf("utls spec error: %w", err)
 	}
-	// Force ALPN to http/1.1 so Cloudflare does not negotiate h2 for WebSocket Upgrade.
-	foundALPN := false
-	for _, ext := range spec.Extensions {
-		if alpn, ok := ext.(*utls.ALPNExtension); ok {
-			alpn.AlpnProtocols = []string{"http/1.1"}
-			foundALPN = true
-			break
+	alpnMode := strings.ToLower(strings.TrimSpace(alpnOverride))
+	var nextProtos []string
+	if alpnMode == "none" || alpnMode == "off" {
+		filtered := spec.Extensions[:0]
+		for _, ext := range spec.Extensions {
+			if _, ok := ext.(*utls.ALPNExtension); ok {
+				continue
+			}
+			filtered = append(filtered, ext)
 		}
-	}
-	if !foundALPN {
-		spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{
-			AlpnProtocols: []string{"http/1.1"},
-		})
+		spec.Extensions = filtered
+	} else {
+		// Force ALPN to http/1.1 so Cloudflare does not negotiate h2 for WebSocket Upgrade.
+		nextProtos = []string{"http/1.1"}
+		foundALPN := false
+		for _, ext := range spec.Extensions {
+			if alpn, ok := ext.(*utls.ALPNExtension); ok {
+				alpn.AlpnProtocols = []string{"http/1.1"}
+				foundALPN = true
+				break
+			}
+		}
+		if !foundALPN {
+			spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{
+				AlpnProtocols: []string{"http/1.1"},
+			})
+		}
 	}
 
 	uConn := utls.UClient(baseConn, &utls.Config{
 		ServerName:         sni,
 		InsecureSkipVerify: false,
-		NextProtos:         []string{"http/1.1"},
+		NextProtos:         nextProtos,
 	}, utls.HelloCustom)
 
 	if err := uConn.ApplyPreset(&spec); err != nil {
@@ -285,7 +303,7 @@ func DialWebSocketCarrier(ctx context.Context, cfg DialConfig) (*DialResult, err
 				delay := time.Duration(cfg.FragDelayMs) * time.Millisecond
 				baseConn = NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
 			}
-			uConn, err := DialUTLSHTTP11(dialCtx, baseConn, sni)
+			uConn, err := DialUTLSHTTP11WithALPN(dialCtx, baseConn, sni, cfg.ALPN)
 			if err != nil {
 				rawConn.Close()
 				return nil, err

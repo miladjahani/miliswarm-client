@@ -109,6 +109,22 @@ func ComputeExpectedAck(authKey, nonce16 []byte) []byte {
 }
 
 // Conn wraps a single 0-RTT Fast-Path WebSocket as an io.ReadWriteCloser with native full-speed streaming.
+var noFragFallbackCache sync.Map // targetAddr -> time.Time expiry
+
+func shouldSkipFrag(targetAddr string) bool {
+	if v, ok := noFragFallbackCache.Load(targetAddr); ok {
+		if exp, ok2 := v.(time.Time); ok2 && time.Now().Before(exp) {
+			return true
+		}
+		noFragFallbackCache.Delete(targetAddr)
+	}
+	return false
+}
+
+func markSkipFrag(targetAddr string) {
+	noFragFallbackCache.Store(targetAddr, time.Now().Add(5*time.Minute))
+}
+
 type Conn struct {
 	ws         *websocket.Conn
 	c2sMask    *proto.CTRMaskStream
@@ -231,7 +247,7 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 					delay := time.Duration(cfg.FragDelayMs) * time.Millisecond
 					baseConn = transport.NewFragmentConn(rawConn, cfg.FragMin, cfg.FragMax, delay/2, delay)
 				}
-				uConn, err := transport.DialUTLSHTTP11(dialCtx, baseConn, sni)
+				uConn, err := transport.DialUTLSHTTP11WithALPN(dialCtx, baseConn, sni, cfg.ALPN)
 				if err != nil {
 					rawConn.Close()
 					return nil, err
@@ -244,15 +260,18 @@ func Dial(ctx context.Context, cfg transport.DialConfig, masterSecret []byte, ta
 		return dialer.DialContext(actx, wsURL, headers)
 	}
 
-	useFragInit := cfg.FragEnabled && !cfg.IsPlainHTTP()
+	useFragInit := cfg.FragEnabled && !cfg.IsPlainHTTP() && !shouldSkipFrag(targetAddr)
 	firstTimeout := timeout
-	if useFragInit && firstTimeout > 4500*time.Millisecond {
-		firstTimeout = 4500 * time.Millisecond
+	if useFragInit && firstTimeout > 3000*time.Millisecond {
+		firstTimeout = 3000 * time.Millisecond
 	}
 	ws, resp, err := dialAttempt(useFragInit, firstTimeout)
 	if err != nil && resp == nil && useFragInit && ctx.Err() == nil {
-		// Carrier/CGNAT may drop fragmented ClientHello segments; retry once unfragmented.
+		// Carrier/CGNAT may drop fragmented ClientHello segments; retry once unfragmented and cache for 5m.
 		ws, resp, err = dialAttempt(false, timeout)
+		if err == nil {
+			markSkipFrag(targetAddr)
+		}
 	}
 	if err != nil {
 		if resp != nil {

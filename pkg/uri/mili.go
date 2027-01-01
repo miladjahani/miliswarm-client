@@ -16,7 +16,7 @@ type Config struct {
 	UUID       string
 	Host       string
 	Port       int
-	Mode       string // "auto" (default: XHTTP H2 -> WS 0-RTT), "xhttp", "h2", "fast", or "mux"
+	Mode       string // "fast" (default: WS 0-RTT), "auto" (WS 0-RTT -> H2 fallback), "mux", "xhttp", or "h2"
 	Path       string // optional XHTTP/WS path (e.g. /xhttp/<prefix>)
 	Security   string // "tls" (default) or "none" (zero-SNI non-TLS WS)
 	ALPN       string // optional ALPN hint
@@ -24,8 +24,8 @@ type Config struct {
 	Morph      bool   // Head-of-Flow Morphing
 	RaceMs     int    // Speculative Racing hedge delay in ms (default 900)
 	Frag       bool   // default true
-	FragMin    int    // default 10 (matches MiLi-Panel XHTTP)
-	FragMax    int    // default 20 (matches MiLi-Panel XHTTP)
+	FragMin    int    // default 20 (fast v1.2)
+	FragMax    int    // default 60 (fast v1.2)
 	FragDelay  int    // default 10 (ms)
 	EdgeIPs    []string
 	SNI        string
@@ -84,7 +84,7 @@ func ParseMiliURI(raw string) (*Config, error) {
 	q := u.Query()
 	mode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
 	if mode == "" {
-		mode = "auto"
+		mode = "fast"
 	}
 	if mode != "fast" && mode != "mux" && mode != "h2" && mode != "xhttp" && mode != "auto" {
 		return nil, fmt.Errorf("unsupported mode %q (expected auto, xhttp, h2, fast, or mux)", mode)
@@ -117,11 +117,11 @@ func ParseMiliURI(raw string) (*Config, error) {
 		frag = low == "1" || low == "true" || low == "yes" || low == "on"
 	}
 
-	fmin := 10
+	fmin := 20
 	if v, err := strconv.Atoi(q.Get("fmin")); err == nil && v > 0 {
 		fmin = v
 	}
-	fmax := 20
+	fmax := 60
 	if v, err := strconv.Atoi(q.Get("fmax")); err == nil && v >= fmin {
 		fmax = v
 	} else if fmax < fmin {
@@ -195,7 +195,7 @@ func FormatMiliURI(cfg Config) string {
 	}
 	mode := cfg.Mode
 	if mode == "" {
-		mode = "auto"
+		mode = "fast"
 	}
 	q := url.Values{}
 	q.Set("mode", mode)

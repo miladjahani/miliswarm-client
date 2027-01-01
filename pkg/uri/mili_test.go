@@ -57,7 +57,25 @@ func TestParseAndFormatXHTTPAndNonTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseMiliURI plain failed: %v", err)
 	}
-	if cfgPlain.Security != "none" || cfgPlain.Mode != "auto" {
-		t.Fatalf("expected security=none & mode=auto on port 80, got %+v", cfgPlain)
+	if cfgPlain.Security != "none" || cfgPlain.Mode != "fast" {
+		t.Fatalf("expected security=none & mode=fast on port 80, got %+v", cfgPlain)
+	}
+}
+
+func TestParseAndFormatALPNAndFastDefaults(t *testing.T) {
+	raw := "mili://550e8400-e29b-41d4-a716-446655440000@example.workers.dev:2083?alpn=none#FastTest"
+	cfg, err := ParseMiliURI(raw)
+	if err != nil {
+		t.Fatalf("ParseMiliURI failed: %v", err)
+	}
+	if cfg.Mode != "fast" || cfg.FragMin != 20 || cfg.FragMax != 60 || cfg.ALPN != "none" {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	rt, err := ParseMiliURI(FormatMiliURI(*cfg))
+	if err != nil {
+		t.Fatalf("re-parse failed: %v", err)
+	}
+	if rt.Mode != "fast" || rt.ALPN != "none" {
+		t.Fatalf("round-trip mismatch: %+v", rt)
 	}
 }

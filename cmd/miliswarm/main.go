@@ -233,7 +233,7 @@ func main() {
 	edgeIP := flag.String("edge-ip", "", "Optional clean Edge IP or comma-separated IP:Port list")
 	uuidStr := flag.String("uuid", "550e8400-e29b-41d4-a716-446655440000", "MiLi-Swarm UUID")
 	proxyHints := flag.String("proxy-hints", "", "Comma-separated fallback ProxyIPs (host:port) for Cloudflare-hosted sites")
-	mode := flag.String("mode", "auto", "Transport mode: auto (XHTTP H2->WS fallback), xhttp/h2 (HTTP/2 stream-one), fast (WS 0-RTT), or mux")
+	mode := flag.String("mode", "fast", "Transport mode: fast (WS 0-RTT default), auto (WS 0-RTT->H2 fallback), mux, or xhttp/h2")
 	pathFlag := flag.String("path", "", "Optional XHTTP/WS request path (e.g. /xhttp/sync)")
 	securityFlag := flag.String("security", "", "TLS security mode: tls (default) or none (non-TLS zero-SNI)")
 	xpadFlag := flag.String("xpad", "100-1000", "X-Padding random header length range (e.g. 100-1000 or off)")
@@ -242,8 +242,8 @@ func main() {
 	dialMode := flag.String("dial-mode", "", "Optional anti-DPI dialMode (e.g. Decoy222.auto.chatgpt.com, mili.auto.cf, dual)")
 	raceMs := flag.Int("race-ms", 900, "Speculative Racing hedge delay in ms across multiple edges (0=off)")
 	frag := flag.Bool("frag", true, "Enable TLS ClientHello fragmentation (default true)")
-	fragMin := flag.Int("frag-min", 10, "Minimum TLS fragment chunk size")
-	fragMax := flag.Int("frag-max", 20, "Maximum TLS fragment chunk size")
+	fragMin := flag.Int("frag-min", 20, "Minimum TLS fragment chunk size")
+	fragMax := flag.Int("frag-max", 60, "Maximum TLS fragment chunk size")
 	fragDelay := flag.Int("frag-delay", 10, "Max fragment jitter delay (ms)")
 	maxCarriers := flag.Int("carriers", 6, "Maximum parallel Worker carriers in swarm pool")
 	perCarrier := flag.Int("per-carrier", 4, "Maximum concurrent streams per Worker carrier")
@@ -505,16 +505,18 @@ func main() {
 						} else {
 							err = e
 						}
-					default: // "auto": XHTTP H2 stream-one primary -> WS 0-RTT fallback
-						h2Ctx, h2Cancel := context.WithTimeout(dctx, 6*time.Second)
-						h2c, e := h2stream.Dial(h2Ctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
-						h2Cancel()
+					default: // "auto": WS 0-RTT primary (4s) -> XHTTP H2 fallback
+						wsCtx, wsCancel := context.WithTimeout(dctx, 4*time.Second)
+						fc, e := fastpath.Dial(wsCtx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+						wsCancel()
 						if e == nil {
-							conn = h2c
+							conn = fc
 						} else if dctx.Err() == nil {
-							fc, e2 := fastpath.Dial(dctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+							h2Ctx, h2Cancel := context.WithTimeout(dctx, 5*time.Second)
+							h2c, e2 := h2stream.Dial(h2Ctx, c, masterSecret, targetHost, targetPort, routeHint, proxyHint, initData)
+							h2Cancel()
 							if e2 == nil {
-								conn = fc
+								conn = h2c
 							} else {
 								err = e2
 							}
