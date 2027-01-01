@@ -1,4 +1,4 @@
-# miliswarm-client (Private POC)
+# miliswarm-client
 
 موتور کلاینت **MiLi-Swarm v1.0** به زبان Go با `uTLS` کروم، `TLS Fragmentation`، احراز هویت شبح، مولتی‌پلکس 0-RTT و سرور محلی `SOCKS5`.
 

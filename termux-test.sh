@@ -2,8 +2,8 @@
 set -e
 
 ARTIFACT_ID="18047063380"
-WORKER_HOST="miliswarm-worker.s8x3h0bhga.workers.dev"
-WORKER_UUID="570eaafe-9dc4-4901-9ebc-07f8d3c310ba"
+WORKER_HOST="${WORKER_HOST:-your-worker.workers.dev}"
+WORKER_UUID="${WORKER_UUID:-550e8400-e29b-41d4-a716-446655440000}"
 EDGE_IP="${1:-}"
 
 if [ -z "$GH_TOKEN" ]; then
